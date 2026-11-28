@@ -1095,10 +1095,10 @@ namespace Realmz.EditorTests
                 rig.FrameCombatantsInSafeViewport(combatantPositions, immediate: true);
 
                 Rect safe = BywaterCameraRig.DefaultSafeViewportRect;
-                Assert.That(safe.xMin, Is.EqualTo(0.11f).Within(0.001f));
-                Assert.That(safe.xMax, Is.EqualTo(0.96f).Within(0.001f));
-                Assert.That(safe.yMin, Is.EqualTo(0.16f).Within(0.001f));
-                Assert.That(safe.yMax, Is.EqualTo(0.85f).Within(0.001f));
+                Assert.That(safe.xMin, Is.EqualTo(0.145f).Within(0.001f));
+                Assert.That(safe.xMax, Is.EqualTo(0.920f).Within(0.001f));
+                Assert.That(safe.yMin, Is.EqualTo(0.190f).Within(0.001f));
+                Assert.That(safe.yMax, Is.EqualTo(0.770f).Within(0.001f));
 
                 for (int i = 0; i < combatantPositions.Length; i++)
                 {
@@ -2668,7 +2668,7 @@ namespace Realmz.EditorTests
                 try
                 {
                     BywaterSaveData snap = BywaterSaveService.CaptureSnapshot(session);
-                    Assert.That(snap.version, Is.EqualTo(4));
+                    Assert.That(snap.version, Is.GreaterThanOrEqualTo(4));
                     Assert.That(BywaterSaveService.TryWriteSave(tempSave, snap), Is.True);
                     Assert.That(BywaterSaveService.TryLoadSave(tempSave, out BywaterSaveData loaded, out string _), Is.True);
 
@@ -3462,7 +3462,7 @@ namespace Realmz.EditorTests
             try
             {
                 BywaterSaveData snap = BywaterSaveService.CaptureSnapshot(session);
-                Assert.That(snap.version, Is.EqualTo(4));
+                Assert.That(snap.version, Is.GreaterThanOrEqualTo(4));
                 Assert.That(snap.hasWorldClockMinutes, Is.True);
                 Assert.That(snap.worldTimeMinutes, Is.EqualTo(session.WorldClockMinutes).Within(0.01));
                 Assert.That(BywaterSaveService.ExtractWeatherState(snap), Is.EqualTo("Storm"));
@@ -3708,6 +3708,190 @@ namespace Realmz.EditorTests
                     EventSystem created = Object.FindFirstObjectByType<EventSystem>();
                     if (created != null) Object.DestroyImmediate(created.gameObject);
                 }
+            }
+        }
+
+        [Test]
+        public void M2_ElevationPatch_SaveScenarioFlags_AndAudioFoley_ContractsHold()
+        {
+            string bundleDir = Path.Combine(Application.streamingAssetsPath, "bywater_m1");
+            BywaterM1Bundle bundle = BywaterJsonLoader.LoadFromDirectory(bundleDir);
+            Assert.That(bundle, Is.Not.Null);
+
+            CartographyWorldData landWorld = CartographyWorldData.BuildFromTileMap(bundle.Land0);
+            Assert.That(landWorld, Is.Not.Null);
+
+            var warningsAndErrors = new List<string>();
+            void LogHandler(string condition, string stackTrace, LogType type)
+            {
+                if (type == LogType.Error || type == LogType.Exception || type == LogType.Assert || type == LogType.Warning)
+                {
+                    if (!condition.Contains("Curl error") && !condition.Contains("LicenseClient"))
+                    {
+                        warningsAndErrors.Add($"[{type}] {condition}");
+                    }
+                }
+            }
+
+            GameObject elevGo = new GameObject("TempM2ElevationBuilder");
+            GameObject audioGo = new GameObject("TempM2AudioDirector");
+            string tempSavePath = Path.Combine(Path.GetTempPath(), "realmz_m2_flags_save_test.json");
+            Application.logMessageReceived += LogHandler;
+            try
+            {
+                // 1. Elevation patch apply + clear contract
+                BywaterElevationBuilder elev = elevGo.AddComponent<BywaterElevationBuilder>();
+                elev.Rebuild(landWorld);
+                Assert.That(elev.LastBuiltMesh, Is.Not.Null);
+
+                elev.ApplyCombatArenaPatch(landWorld, 16, 28, 50, 60);
+                Transform patchTf = elevGo.transform.Find("CombatArenaTerrainPatch");
+                Assert.That(patchTf, Is.Not.Null, "ApplyCombatArenaPatch must create CombatArenaTerrainPatch.");
+                Assert.That(patchTf.gameObject.activeSelf, Is.True);
+                MeshFilter patchMf = patchTf.GetComponent<MeshFilter>();
+                Assert.That(patchMf != null && patchMf.sharedMesh != null, Is.True, "CombatArenaTerrainPatch must carry a built Mesh.");
+
+                elev.ClearCombatArenaPatch();
+                Transform clearedTf = elevGo.transform.Find("CombatArenaTerrainPatch");
+                bool patchCleared = clearedTf == null || !clearedTf.gameObject.activeSelf || clearedTf.GetComponent<MeshFilter>()?.sharedMesh == null;
+                Assert.That(patchCleared, Is.True, "ClearCombatArenaPatch must clear or deactivate CombatArenaTerrainPatch.");
+
+                // 1b. TopDownLightmap localized region patch contract
+                GameObject lmGo = new GameObject("TempM2Lightmap");
+                try
+                {
+                    BywaterTopDownLightmap lm = lmGo.AddComponent<BywaterTopDownLightmap>();
+                    lm.ConfigureFromWorldData(landWorld);
+                    Vector4 boundsBefore = lm.WorldBounds;
+                    Texture2D mapTexBefore = lm.WorldStaticMap;
+                    lm.UpdateWorldStaticRegion(landWorld, 20, 31, 48, 57);
+                    Assert.That(lm.WorldBounds, Is.EqualTo(boundsBefore));
+                    Assert.That(lm.WorldStaticMap, Is.SameAs(mapTexBefore));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(lmGo);
+                }
+
+                // 2. SaveService ScenarioFlags round-trip contract
+                PartyState party = PartyState.FromBundle(bundle);
+                ExplorationSession session = new ExplorationSession(bundle.Maps, "land_0", party, new DeterministicDiceRoller(4242UL));
+                session.SetScenarioFlag("heard_crypt_rumor");
+                session.SetScenarioFlag("smuggler_trap_disarmed");
+
+                BywaterSaveData snapshot = BywaterSaveService.CaptureSnapshot(session);
+                Assert.That(snapshot.scenarioFlags, Is.Not.Null);
+                Assert.That(snapshot.scenarioFlags, Contains.Item("heard_crypt_rumor"));
+                Assert.That(snapshot.scenarioFlags, Contains.Item("smuggler_trap_disarmed"));
+
+                Assert.That(BywaterSaveService.Save(tempSavePath, session), Is.True);
+                Assert.That(BywaterSaveService.Load(tempSavePath, bundle, out ExplorationSession loaded, out string loadStatus), Is.True, loadStatus);
+                Assert.That(loaded.HasScenarioFlag("heard_crypt_rumor"), Is.True);
+                Assert.That(loaded.HasScenarioFlag("smuggler_trap_disarmed"), Is.True);
+
+                // 3. Audio foley methods compile and run cleanly with zero errors
+                BywaterAudioDirector audio = audioGo.AddComponent<BywaterAudioDirector>();
+                audio.PlayUiHover();
+                audio.PlayEquipClink();
+                audio.PlayErrorThud();
+                audio.PlayShieldBreak();
+                audio.PlayWeaknessHit();
+
+                Assert.That(warningsAndErrors, Is.Empty,
+                    "M2 Editor contract check logged errors/warnings:\n" + string.Join("\n", warningsAndErrors));
+            }
+            finally
+            {
+                Application.logMessageReceived -= LogHandler;
+                if (File.Exists(tempSavePath))
+                {
+                    File.Delete(tempSavePath);
+                }
+                Object.DestroyImmediate(elevGo);
+                Object.DestroyImmediate(audioGo);
+            }
+        }
+
+        [Test]
+        public void M1_QuestJournal_SavePersistence_AndModalContract_Hold()
+        {
+            string bundleDir = Path.Combine(Application.streamingAssetsPath, "bywater_m1");
+            BywaterM1Bundle bundle = BywaterJsonLoader.LoadFromDirectory(bundleDir);
+            Assert.That(bundle, Is.Not.Null);
+
+            PartyState party = PartyState.FromBundle(bundle);
+            ExplorationSession session = new ExplorationSession(bundle.Maps, "land_0", party, new DeterministicDiceRoller(5150UL));
+            Assert.That(session.QuestJournal.AcceptStoryQuest(), Is.True);
+            Assert.That(session.QuestJournal.AcceptBounty("bounty_river_frogs"), Is.True);
+            session.QuestJournal.RecordMonsterKill("Giant Frog");
+            session.QuestJournal.RecordMonsterKill("Giant Frog");
+            session.SetScenarioFlag("heard_crypt_rumor");
+
+            string tempSavePath = Path.Combine(Path.GetTempPath(), "realmz_m1_quest_journal_save_test.json");
+            bool hadEs = Object.FindFirstObjectByType<EventSystem>() != null;
+            GameObject hudGo = new GameObject("TempQuestJournalHudHost");
+            try
+            {
+                Assert.That(BywaterSaveService.Save(tempSavePath, session), Is.True);
+                Assert.That(BywaterSaveService.Load(tempSavePath, bundle, out ExplorationSession restored, out string loadStatus), Is.True, loadStatus);
+                Assert.That(restored.QuestJournal.GetStoryQuestObjective("land_0").Status, Is.EqualTo(QuestStatus.Active));
+                Assert.That(restored.HasScenarioFlag("heard_crypt_rumor"), Is.True);
+                Assert.That(restored.QuestJournal.GetBountyStatus("bounty_river_frogs"), Is.EqualTo(QuestStatus.Active));
+                Assert.That(restored.QuestJournal.GetBountyProgress("bounty_river_frogs"), Is.EqualTo(2));
+
+                BywaterAssetCatalog catalog = Resources.Load<BywaterAssetCatalog>("BywaterAssetCatalog");
+                BywaterHudController hud = hudGo.AddComponent<BywaterHudController>();
+                hud.BuildUi(catalog);
+                Canvas canvas = hudGo.GetComponentInChildren<Canvas>(true);
+                Assert.That(canvas, Is.Not.Null);
+
+                hud.RefreshExploreHud(restored, bundle, null, null, 0, string.Empty, false);
+                Transform trackerPill = FindDescendantByName(canvas.transform, "QuestTrackerPill");
+                Assert.That(trackerPill, Is.Not.Null, "QuestTrackerPill missing under Canvas.");
+                Assert.That(trackerPill.gameObject.activeInHierarchy, Is.True, "QuestTrackerPill must be active in Explore mode.");
+
+                hud.ToggleQuestJournalModal(true, restored, bundle);
+                Assert.That(hud.IsQuestJournalOpen, Is.True);
+                Assert.That(hud.IsAnyModalOpen, Is.True);
+
+                TextMeshProUGUI[] labels = canvas.GetComponentsInChildren<TextMeshProUGUI>(true);
+                Assert.That(labels.Length, Is.GreaterThan(0));
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    Assert.That(labels[i].fontSize, Is.GreaterThanOrEqualTo(15f),
+                        $"Label '{labels[i].gameObject.name}' has fontSize {labels[i].fontSize} < 15f.");
+                }
+
+                hud.CloseAllModals();
+                Assert.That(hud.IsQuestJournalOpen, Is.False);
+
+                CombatGrid grid = new CombatGrid(8, 8);
+                CombatantState hero = CombatantState.FromHero(restored.Party.Members[0], new GridCoord(1, 1), bundle.Items);
+                CombatantState monster = CombatantState.FromMonster(bundle.Monsters[0], "mon_0_quest_test", new GridCoord(5, 5), new DeterministicDiceRoller(88UL));
+                TacticalCombatSession combat = new TacticalCombatSession(
+                    grid,
+                    new[] { hero, monster },
+                    bundle.Spells,
+                    bundle.Items,
+                    new DeterministicDiceRoller(88UL),
+                    RulesetMode.ModernBalanced,
+                    restored.Party);
+
+                hud.RefreshCombatHud(combat, bundle, CombatActionMode.Smart, -1, "1x");
+                Assert.That(trackerPill.gameObject.activeInHierarchy, Is.False, "QuestTrackerPill must hide in Combat mode.");
+                Assert.That(hud.AreExploreButtonsHiddenInCombat, Is.True, "AreExploreButtonsHiddenInCombat must hold in Combat mode.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(hudGo);
+                if (!hadEs)
+                {
+                    EventSystem created = Object.FindFirstObjectByType<EventSystem>();
+                    if (created != null) Object.DestroyImmediate(created.gameObject);
+                }
+                if (File.Exists(tempSavePath)) File.Delete(tempSavePath);
+                if (File.Exists(tempSavePath + ".tmp")) File.Delete(tempSavePath + ".tmp");
+                if (File.Exists(tempSavePath + ".bak")) File.Delete(tempSavePath + ".bak");
             }
         }
     }

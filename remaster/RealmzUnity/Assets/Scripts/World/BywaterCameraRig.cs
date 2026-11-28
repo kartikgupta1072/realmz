@@ -19,15 +19,15 @@ namespace Realmz.World
     /// </summary>
     public sealed class BywaterCameraRig : MonoBehaviour
     {
-        public static readonly Rect DefaultSafeViewportRect = new Rect(0.11f, 0.16f, 0.85f, 0.69f);
+        public static readonly Rect DefaultSafeViewportRect = new Rect(0.145f, 0.19f, 0.775f, 0.58f);
         private const float UnitHeadHeightMeters = 1.55f;
-        private const float TacticalPitchDegrees = 64f;
-        private const float PitchBlendDuration = 0.32f;
         private const string VirtualCameraChildName = "CinemachineVirtualCamera";
 
         [Header("Framing")]
         [SerializeField] private float fieldOfView = 34f;
         [SerializeField] private float pitchDegrees = 48f;
+        [SerializeField] private float tacticalPitchDegrees = 64f;
+        [SerializeField] private float pitchBlendDuration = 0.32f;
         [SerializeField] private float defaultDistance = 11.5f;
         [SerializeField] private float exploreDistance = 10.5f;
         [SerializeField] private float combatDistance = 12.5f;
@@ -85,7 +85,7 @@ namespace Realmz.World
         private float _currentPitchDegrees = 48f;
         private float _pitchStartDegrees = 48f;
         private float _pitchTargetDegrees = 48f;
-        private float _pitchBlendElapsed = PitchBlendDuration;
+        private float _pitchBlendElapsed = 0.32f;
         private bool _pitchInitialized;
         private readonly List<Vector3> _lastFramedCombatants = new List<Vector3>(16);
         private Rect _lastFramedSafeViewport = DefaultSafeViewportRect;
@@ -169,6 +169,76 @@ namespace Realmz.World
         public static Vector3 GridToWorld(GridCoord coord, float y = 0f)
         {
             return new Vector3(coord.X + 0.5f, y, -(coord.Y + 0.5f));
+        }
+
+        public void ApplyFeelConfig(Realmz.Data.RealmzFeelConfig config)
+        {
+            if (config == null)
+            {
+                return;
+            }
+
+            fieldOfView = Mathf.Clamp(config.fieldOfView, 15f, 80f);
+            pitchDegrees = Mathf.Clamp(config.explorePitchDegrees, 15f, 85f);
+            tacticalPitchDegrees = Mathf.Clamp(config.tacticalPitchDegrees, 15f, 85f);
+            pitchBlendDuration = Mathf.Max(0.01f, config.pitchBlendDuration);
+            exploreDistance = Mathf.Clamp(config.exploreDistance, minDistance, EffectiveExploreMaxDistance);
+            combatDistance = Mathf.Clamp(config.combatDistance, minDistance, MaxCombatDistance);
+            followSmoothTime = Mathf.Clamp(config.followSmoothTime, 0.01f, 2f);
+            zoomSmoothSpeed = Mathf.Clamp(config.zoomSmoothSpeed, 0.5f, 40f);
+            panSmoothSpeed = Mathf.Clamp(config.panSmoothSpeed, 0.5f, 40f);
+            scrollZoomStep = Mathf.Clamp(config.scrollZoomStep, 0.1f, 10f);
+            keyPanSpeed = Mathf.Clamp(config.keyPanSpeed, 0.5f, 30f);
+            mouseDragPanSpeed = Mathf.Clamp(config.mouseDragPanSpeed, 0.001f, 0.2f);
+
+            if (_cam == null)
+            {
+                _cam = GetComponent<Camera>();
+                if (_cam == null)
+                {
+                    _cam = GetComponentInChildren<Camera>();
+                }
+            }
+
+            if (_cam != null)
+            {
+                _cam.fieldOfView = fieldOfView;
+            }
+
+            if (_cmCamera != null)
+            {
+                _cmCamera.Lens.FieldOfView = fieldOfView;
+            }
+
+            float activeMax = _isCombatMode ? MaxCombatDistance : EffectiveExploreMaxDistance;
+            if (_targetDistance <= 0.001f)
+            {
+                float desired = _isCombatMode ? combatDistance : exploreDistance;
+                _targetDistance = Mathf.Clamp(desired, minDistance, activeMax);
+                _currentDistance = _targetDistance;
+            }
+            else
+            {
+                _targetDistance = Mathf.Clamp(_targetDistance, minDistance, activeMax);
+                _currentDistance = Mathf.Clamp(_currentDistance, minDistance, activeMax);
+            }
+
+            float desiredPitch = IsTacticalPitchActive ? tacticalPitchDegrees : pitchDegrees;
+            if (!_pitchInitialized)
+            {
+                EnsurePitchInitialized();
+            }
+            else
+            {
+                bool midBlend = _pitchBlendElapsed < pitchBlendDuration;
+                _pitchTargetDegrees = desiredPitch;
+                if (!midBlend)
+                {
+                    _currentPitchDegrees = desiredPitch;
+                    _pitchStartDegrees = desiredPitch;
+                    _pitchBlendElapsed = pitchBlendDuration;
+                }
+            }
         }
 
         public void SetTerrainCollider(Collider col)
@@ -318,14 +388,14 @@ namespace Realmz.World
         {
             EnsurePitchInitialized();
             IsTacticalPitchActive = tactical;
-            float targetPitch = tactical ? TacticalPitchDegrees : pitchDegrees;
+            float targetPitch = tactical ? tacticalPitchDegrees : pitchDegrees;
 
             if (immediate)
             {
                 _pitchStartDegrees = targetPitch;
                 _pitchTargetDegrees = targetPitch;
                 _currentPitchDegrees = targetPitch;
-                _pitchBlendElapsed = PitchBlendDuration;
+                _pitchBlendElapsed = pitchBlendDuration;
 
                 if (_isCombatMode && _lastFramedCombatants.Count > 0 && !HasManualPanOffset)
                 {
@@ -1001,23 +1071,23 @@ namespace Realmz.World
             }
 
             _pitchInitialized = true;
-            float basePitch = IsTacticalPitchActive ? TacticalPitchDegrees : pitchDegrees;
+            float basePitch = IsTacticalPitchActive ? tacticalPitchDegrees : pitchDegrees;
             _currentPitchDegrees = basePitch;
             _pitchStartDegrees = basePitch;
             _pitchTargetDegrees = basePitch;
-            _pitchBlendElapsed = PitchBlendDuration;
+            _pitchBlendElapsed = pitchBlendDuration;
         }
 
         private void UpdateTacticalPitchBlend(float dt)
         {
             EnsurePitchInitialized();
-            if (_pitchBlendElapsed >= PitchBlendDuration)
+            if (_pitchBlendElapsed >= pitchBlendDuration)
             {
                 return;
             }
 
-            _pitchBlendElapsed = Mathf.Min(PitchBlendDuration, _pitchBlendElapsed + dt);
-            float t = PitchBlendDuration > 0f ? Mathf.Clamp01(_pitchBlendElapsed / PitchBlendDuration) : 1f;
+            _pitchBlendElapsed = Mathf.Min(pitchBlendDuration, _pitchBlendElapsed + dt);
+            float t = pitchBlendDuration > 0f ? Mathf.Clamp01(_pitchBlendElapsed / pitchBlendDuration) : 1f;
             _currentPitchDegrees = Mathf.SmoothStep(_pitchStartDegrees, _pitchTargetDegrees, t);
 
             if (_isCombatMode && _lastFramedCombatants.Count > 0 && !HasManualPanOffset)

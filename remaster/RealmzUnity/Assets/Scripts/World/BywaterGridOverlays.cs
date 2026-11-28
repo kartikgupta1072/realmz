@@ -47,9 +47,9 @@ namespace Realmz.World
         private static readonly int BaseMapStId = Shader.PropertyToID("_BaseMap_ST");
         private static readonly int MainTexStId = Shader.PropertyToID("_MainTex_ST");
 
-        private static readonly Color ReachableNormalColor = new Color(0.220f, 0.741f, 0.973f, 0.20f); // #38BDF8 @ 20%
-        private static readonly Color ReachableAooColor = new Color(0.980f, 0.800f, 0.082f, 0.20f);    // #FACC15 @ 20%
-        private static readonly Color ThreatenedColor = new Color(0.937f, 0.267f, 0.267f, 0.20f);      // #EF4444 @ 20%
+        private static readonly Color ReachableNormalColor = new Color(0.220f, 0.741f, 0.973f, 0.15f); // #38BDF8 @ 15%
+        private static readonly Color ReachableAooColor = new Color(0.980f, 0.800f, 0.082f, 0.15f);    // #FACC15 @ 15%
+        private static readonly Color ThreatenedColor = new Color(0.937f, 0.267f, 0.267f, 0.15f);      // #EF4444 @ 15%
         private static readonly Color HoverPathSafeColor = new Color(0.220f, 0.741f, 0.973f, 0.56f);
         private static readonly Color HoverPathGoldColor = new Color(0.980f, 0.800f, 0.082f, 0.62f);
         private static readonly Color HoverPathAooColor = new Color(0.98f, 0.25f, 0.18f, 0.66f);
@@ -62,10 +62,10 @@ namespace Realmz.World
         private static readonly Color AoeHostileColor = new Color(0.96f, 0.32f, 0.18f, 0.94f);
         private static readonly Color AoeBlockedColor = new Color(0.22f, 0.22f, 0.25f, 0.78f);
         private static readonly Color FlankGoldColor = new Color(0.98f, 0.80f, 0.15f, 0.60f);
-        private static readonly Color AttackTargetColor = new Color(0.937f, 0.267f, 0.267f, 0.20f);    // #EF4444 @ 20%
+        private static readonly Color AttackTargetColor = new Color(0.937f, 0.267f, 0.267f, 0.15f);    // #EF4444 @ 15%
         private static readonly Color HoveredAttackTargetColor = new Color(0.98f, 0.34f, 0.24f, 0.95f);
         private static readonly Color TacticalSelectColor = new Color(0.98f, 0.84f, 0.24f, 0.92f);
-        private static readonly Color CombatBoundsColor = new Color(0.98f, 0.78f, 0.22f, 0.52f);
+        private static readonly Color CombatBoundsColor = new Color(0.92f, 0.76f, 0.36f, 0.32f);
         private static readonly Color DeploymentZoneFillColor = new Color(0.16f, 0.85f, 0.96f, 0.28f);
         private static readonly Color DeploymentZoneBorderColor = new Color(0.16f, 0.85f, 0.96f, 0.90f);
         private static readonly Color DeploymentSelectedFillColor = new Color(0.28f, 0.94f, 1.00f, 0.56f);
@@ -984,16 +984,20 @@ namespace Realmz.World
                 {
                     int topY = originY;
                     int botY = originY + height - 1;
-                    PlaceQuadWithBaseColor(_combatBoundsLayer, x + 0.5f, GetTileElevation(x, topY) + 0.025f + 0.001f, -(topY + 0.06f), 1.0f, 0.10f, CombatBoundsColor, color);
-                    PlaceQuadWithBaseColor(_combatBoundsLayer, x + 0.5f, GetTileElevation(x, botY) + 0.025f + 0.001f, -(botY + 0.94f), 1.0f, 0.10f, CombatBoundsColor, color);
+                    float topElev = Mathf.Max(GetTileElevation(x, topY), _waterSurfaceHeight) + 0.028f;
+                    float botElev = Mathf.Max(GetTileElevation(x, botY), _waterSurfaceHeight) + 0.028f;
+                    PlaceQuadWithBaseColor(_combatBoundsLayer, x + 0.5f, topElev, -(topY + 0.04f), 1.0f, 0.055f, CombatBoundsColor, color);
+                    PlaceQuadWithBaseColor(_combatBoundsLayer, x + 0.5f, botElev, -(botY + 0.96f), 1.0f, 0.055f, CombatBoundsColor, color);
                 }
 
                 for (int y = originY; y < originY + height; y++)
                 {
                     int leftX = originX;
                     int rightX = originX + width - 1;
-                    PlaceQuadWithBaseColor(_combatBoundsLayer, leftX + 0.06f, GetTileElevation(leftX, y) + 0.025f + 0.001f, -(y + 0.5f), 0.10f, 1.0f, CombatBoundsColor, color);
-                    PlaceQuadWithBaseColor(_combatBoundsLayer, rightX + 0.94f, GetTileElevation(rightX, y) + 0.025f + 0.001f, -(y + 0.5f), 0.10f, 1.0f, CombatBoundsColor, color);
+                    float leftElev = Mathf.Max(GetTileElevation(leftX, y), _waterSurfaceHeight) + 0.028f;
+                    float rightElev = Mathf.Max(GetTileElevation(rightX, y), _waterSurfaceHeight) + 0.028f;
+                    PlaceQuadWithBaseColor(_combatBoundsLayer, leftX + 0.04f, leftElev, -(y + 0.5f), 0.055f, 1.0f, CombatBoundsColor, color);
+                    PlaceQuadWithBaseColor(_combatBoundsLayer, rightX + 0.96f, rightElev, -(y + 0.5f), 0.055f, 1.0f, CombatBoundsColor, color);
                 }
             }
 

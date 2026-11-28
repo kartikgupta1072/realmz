@@ -4011,7 +4011,10 @@ namespace Realmz.Cartography
 
                     if (isMud && (feat == null || feat.ObstacleKind == RealmzCore.Combat.CombatArenaObstacleKind.None))
                     {
-                        AddProp(CartographyPropKind.DecalShoreFoam, propPos.x, propPos.y, propPos.z, 1.55f, 0.80f, isArenaObstacle: false);
+                        CartographyPropKind mudDecal = (DeterministicHash(wx, wy, 701) & 1) == 0
+                            ? CartographyPropKind.DecalPebbles
+                            : CartographyPropKind.DecalMossSkirt;
+                        AddProp(mudDecal, propPos.x, propPos.y, propPos.z, 0.95f, 0.65f, isArenaObstacle: false);
                         if ((DeterministicHash(wx, wy, 709) % 3) == 0)
                         {
                             AddProp(CartographyPropKind.RiverReeds4f, propPos.x, propPos.y, propPos.z, 1.30f, 1.30f, isArenaObstacle: false);

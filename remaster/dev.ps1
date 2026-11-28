@@ -317,6 +317,22 @@ function Invoke-Check {
         Write-Host "[WARN] realmz-foundry mirror check skipped (local mirror not found at $FoundryLocalBin)" -ForegroundColor Yellow
     }
 
+    # 7. Recent git history TEMP: commit hygiene
+    Push-Location $RepoRoot
+    try {
+        $recentSubjects = @(& git log -n 20 --pretty=format:%s 2>$null)
+        $tempCommits = @($recentSubjects | Where-Object { $_ -match '^TEMP:' })
+        if ($tempCommits.Count -gt 0) {
+            Write-Host "[WARN] Found TEMP: commit(s) in recent history: $($tempCommits -join ' | ')" -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "[OK] Release hygiene: 0 TEMP: commits in recent history" -ForegroundColor Green
+        }
+    }
+    finally {
+        Pop-Location
+    }
+
     if ($failures.Count -gt 0) {
         Write-Host ""
         foreach ($err in $failures) {
@@ -346,7 +362,7 @@ function Invoke-SyncCore {
 }
 
 function Invoke-TestPython {
-    Write-Section "Python Tests (realmz-exporter + asset-foundry + local-ai)"
+    Write-Section "Python Tests (realmz-exporter + asset-foundry + local-ai + audio-pipeline)"
     $exporterDir = Join-Path $RemasterRoot "realmz-exporter"
     & python -m unittest discover -s $exporterDir -p "test_*.py" -v
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -354,6 +370,17 @@ function Invoke-TestPython {
     $scriptsDir = Join-Path $RemasterRoot "scripts"
     if (Test-Path $scriptsDir) {
         & python -m unittest discover -s $scriptsDir -p "test_*.py" -v
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+
+    $audioPipelineDir = Join-Path $RemasterRoot "audio-pipeline"
+    if (Test-Path $audioPipelineDir) {
+        if (Test-Path $FoundryVenvPy) {
+            & $FoundryVenvPy -m unittest discover -s $audioPipelineDir -p "test_*.py" -v
+        }
+        else {
+            & python -m unittest discover -s $audioPipelineDir -p "test_*.py" -v
+        }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 
@@ -518,25 +545,7 @@ function Invoke-Build {
     Write-Host "[OK] Built $BuildExe ($mb MB across $($buildDirFiles.Count) files)" -ForegroundColor Green
 }
 
-function Invoke-Smoke {
-    Write-Section "Standalone 8s Smoke Test"
-    if (-not (Test-Path $BuildExe)) {
-        Write-Host "[FAIL] Standalone exe not found: $BuildExe. Run 'dev.ps1 build' first." -ForegroundColor Red
-        exit 1
-    }
-    $proc = Start-Process -FilePath $BuildExe -PassThru
-    Start-Sleep -Seconds 8
-    $alive = -not $proc.HasExited
-    if ($alive) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 500
-    }
-    Write-Host "alive_at_8s=$alive"
-    if (-not $alive) {
-        Write-Host "[FAIL] Realmz.exe exited before 8 seconds (exitCode=$($proc.ExitCode))." -ForegroundColor Red
-        exit 1
-    }
-
+function Assert-PlayerLogClean {
     $localLow = Join-Path $env:USERPROFILE "AppData\LocalLow"
     $playerLogs = @(Get-ChildItem -Path $localLow -Filter "Player.log" -Recurse -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -match "Realmz" } |
@@ -558,6 +567,141 @@ function Invoke-Smoke {
     }
 }
 
+function Invoke-Smoke {
+    Write-Section "Standalone 8s Smoke Test"
+    if (-not (Test-Path $BuildExe)) {
+        Write-Host "[FAIL] Standalone exe not found: $BuildExe. Run 'dev.ps1 build' first." -ForegroundColor Red
+        exit 1
+    }
+    $proc = Start-Process -FilePath $BuildExe -PassThru
+    Start-Sleep -Seconds 8
+    $alive = -not $proc.HasExited
+    if ($alive) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Host "alive_at_8s=$alive"
+    if (-not $alive) {
+        Write-Host "[FAIL] Realmz.exe exited before 8 seconds (exitCode=$($proc.ExitCode))." -ForegroundColor Red
+        exit 1
+    }
+
+    Assert-PlayerLogClean
+}
+
+function Invoke-Perf {
+    $duration = 12
+    $toggleArgs = New-Object System.Collections.Generic.List[string]
+    $allowedToggles = @("--no-foliage", "--no-dof", "--no-bloom", "--no-vfx", "--no-shadows")
+
+    if ($null -ne $Rest -and $Rest.Count -gt 0) {
+        for ($i = 0; $i -lt $Rest.Count; $i++) {
+            $arg = $Rest[$i]
+            if ($arg -eq "-Duration") {
+                if ($i + 1 -ge $Rest.Count) { throw "Missing value for -Duration" }
+                $parsedDuration = 0
+                if (-not [int]::TryParse($Rest[++$i], [ref]$parsedDuration) -or $parsedDuration -le 0) {
+                    throw "Invalid -Duration '$($Rest[$i])'. Expected positive integer."
+                }
+                $duration = $parsedDuration
+            }
+            elseif ($allowedToggles -contains $arg) {
+                $toggleArgs.Add($arg)
+            }
+            else {
+                throw "Unknown perf argument: $arg"
+            }
+        }
+    }
+
+    Write-Section "Standalone Perf Soak (${duration}s)"
+    if (-not (Test-Path $BuildExe)) {
+        Write-Host "[FAIL] Standalone exe not found: $BuildExe. Run 'dev.ps1 build' first." -ForegroundColor Red
+        exit 1
+    }
+
+    Ensure-Dir $RunsDir
+    $reportPath = Join-Path $RunsDir "perf_soak_report.json"
+    if (Test-Path $reportPath) {
+        Remove-Item $reportPath -Force
+    }
+
+    $prevSoak = $env:REALMZ_PERF_SOAK
+    $prevSoakSeconds = $env:REALMZ_PERF_SOAK_SECONDS
+    $prevPerfOut = $env:REALMZ_PERF_OUT
+    $prevSeed = $env:REALMZ_RNG_SEED
+
+    try {
+        $env:REALMZ_PERF_SOAK = "1"
+        $env:REALMZ_PERF_SOAK_SECONDS = [string]$duration
+        $env:REALMZ_PERF_OUT = $reportPath
+        $env:REALMZ_RNG_SEED = "20261125"
+
+        if ($toggleArgs.Count -gt 0) {
+            Write-Host "Launch toggles: $($toggleArgs -join ' ')"
+            $proc = Start-Process -FilePath $BuildExe -ArgumentList $toggleArgs.ToArray() -PassThru
+        }
+        else {
+            $proc = Start-Process -FilePath $BuildExe -PassThru
+        }
+
+        $timeoutMs = ($duration + 45) * 1000
+        $exited = $proc.WaitForExit($timeoutMs)
+        if (-not $exited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Write-Host "[FAIL] Realmz.exe perf soak timed out after $($duration + 45)s." -ForegroundColor Red
+            exit 1
+        }
+        if ($proc.ExitCode -ne 0) {
+            Write-Host "[FAIL] Realmz.exe perf soak exited with code $($proc.ExitCode)." -ForegroundColor Red
+            exit $proc.ExitCode
+        }
+    }
+    finally {
+        $env:REALMZ_PERF_SOAK = $prevSoak
+        $env:REALMZ_PERF_SOAK_SECONDS = $prevSoakSeconds
+        $env:REALMZ_PERF_OUT = $prevPerfOut
+        $env:REALMZ_RNG_SEED = $prevSeed
+    }
+
+    if (-not (Test-Path $reportPath)) {
+        Write-Host "[FAIL] Perf soak report not generated at $reportPath." -ForegroundColor Red
+        exit 1
+    }
+
+    $report = Get-Content -Path $reportPath -Raw | ConvertFrom-Json
+    $flagsDisplay = "none"
+    if ($null -ne $report.activeFlags) {
+        if ($report.activeFlags -is [System.Array]) {
+            $flagsDisplay = if ($report.activeFlags.Count -gt 0) { $report.activeFlags -join ", " } else { "none" }
+        }
+        else {
+            $flagsDisplay = [string]$report.activeFlags
+        }
+    }
+
+    Write-Host "Perf Report ($reportPath):" -ForegroundColor Green
+    Write-Host "  durationSeconds : $($report.durationSeconds)"
+    Write-Host "  frameCount      : $($report.frameCount)"
+    Write-Host "  avgFps          : $($report.avgFps)"
+    Write-Host "  minFps          : $($report.minFps)"
+    Write-Host "  p50FrameMs      : $($report.p50FrameMs)"
+    Write-Host "  p95FrameMs      : $($report.p95FrameMs)"
+    Write-Host "  p99FrameMs      : $($report.p99FrameMs)"
+    Write-Host "  avgDrawCalls    : $($report.avgDrawCalls)"
+    Write-Host "  avgBatches      : $($report.avgBatches)"
+    Write-Host "  memoryDeltaMB   : $($report.memoryDeltaMB)"
+    Write-Host "  activeFlags     : $flagsDisplay"
+
+    if ($report.frameCount -le 30 -or $report.avgFps -le 15) {
+        Write-Host "[FAIL] Perf soak thresholds failed (expected frameCount > 30 and avgFps > 15)." -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "[OK] Perf soak thresholds passed." -ForegroundColor Green
+
+    Assert-PlayerLogClean
+}
+
 function Invoke-Help {
     Write-Host "Realmz HD-2D Remaster Dev CLI (remaster/dev.ps1)" -ForegroundColor Cyan
     Write-Host "Usage: powershell -ExecutionPolicy Bypass -File remaster/dev.ps1 <command> [options]"
@@ -566,13 +710,14 @@ function Invoke-Help {
     Write-Host "  status           Show git, RealmzCore.dll parity, Unity Editor, build, and proof status"
     Write-Host "  check            Run static invariant checks (branch, Core purity, MonoBehaviour, dashes, mirror)"
     Write-Host "  sync-core        Build RealmzCore Release, run RealmzCore.Tests, and sync RealmzCore.dll"
-    Write-Host "  test-python      Run realmz-exporter and asset-foundry Python unit tests"
+    Write-Host "  test-python      Run realmz-exporter, audio-pipeline, and asset-foundry Python unit tests"
     Write-Host "  test-fast        Run sync-core + check + test-python"
     Write-Host "  unity-recompile  Run unity.exe recompile --strict on open Unity Editor"
     Write-Host "  unity-tests      Run Unity batchmode tests (-Mode EditMode|PlayMode|All [-CaptureProofs] [-Filter <name>])"
     Write-Host "  proof            Run PlayMode tests with REALMZ_CAPTURE_PROOFS=1 to .scratch/proofs/"
     Write-Host "  build            Sync RealmzCore and build Windows Standalone Realmz.exe"
     Write-Host "  smoke            Launch Realmz.exe for 8s and verify 0 Player.log errors"
+    Write-Host "  perf             Run standalone perf soak (-Duration <sec> [--no-foliage] [--no-dof] [--no-bloom] [--no-vfx] [--no-shadows])"
     Write-Host "  test-all         Run test-fast + unity-tests -Mode All"
     Write-Host "  local-ai         Run local Ollama/VRAM coordinator (status, evict, vision-qa, log-triage, summarize, draft-content)"
 }
@@ -588,6 +733,7 @@ switch ($Command.ToLowerInvariant()) {
     "proof"           { $Mode = "PlayMode"; $CaptureProofs = $true; Invoke-UnityTests }
     "build"           { Invoke-Build }
     "smoke"           { Invoke-Smoke }
+    "perf"            { Invoke-Perf }
     "test-all"        { Invoke-SyncCore; Invoke-Check; Invoke-TestPython; $Mode = "All"; Invoke-UnityTests }
     "local-ai"        { Invoke-LocalAi }
     default           { Invoke-Help }

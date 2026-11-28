@@ -22,7 +22,8 @@ namespace Realmz.Game
         Ranged = 2,
         Spell = 3,
         Potion = 4,
-        Shove = 5
+        Shove = 5,
+        ClassSkill = 6
     }
 
     /// <summary>
@@ -123,6 +124,21 @@ namespace Realmz.Game
             public string ActionId;
             public CombatActionMode BoundMode;
             public int BoundSpellId;
+            public string BoundClassSkillId;
+            public string TooltipTitle;
+            public string TooltipBody;
+        }
+
+        private sealed class ClassSkillSlotRefs
+        {
+            public GameObject Root;
+            public Button Button;
+            public Image Background;
+            public Image Icon;
+            public TextMeshProUGUI NameText;
+            public Image CostBadgeBg;
+            public TextMeshProUGUI CostBadgeText;
+            public string BoundSkillId;
             public string TooltipTitle;
             public string TooltipBody;
         }
@@ -231,6 +247,8 @@ namespace Realmz.Game
         private readonly List<HeroCardRefs> _heroCards = new List<HeroCardRefs>(6);
         private TextMeshProUGUI _hoverCoordText;
         private TextMeshProUGUI _hoverDetailText;
+        private TextMeshProUGUI _questTrackerTitleLabel;
+        private TextMeshProUGUI _questTrackerObjectiveLabel;
 
         // Party / Stash / Camp Drawer
         private GameObject _partyDrawerRoot;
@@ -342,6 +360,8 @@ namespace Realmz.Game
         private GameObject _targetingBannerRoot;
         private Image _targetingBannerBg;
         private TextMeshProUGUI _targetingBannerText;
+        private GameObject _classSkillsBarRoot;
+        private readonly List<ClassSkillSlotRefs> _classSkillSlots = new List<ClassSkillSlotRefs>(3);
         private GameObject _spellPowerRow;
         private readonly Button[] _spellPowerBtns = new Button[3];
         private readonly TextMeshProUGUI[] _spellPowerBtnLabels = new TextMeshProUGUI[3];
@@ -478,6 +498,7 @@ namespace Realmz.Game
         public event Action OnEndTurnRequested;
         public event Action OnCycleSpeedRequested;
         public event Action<int> OnSpellSelected;
+        public event Action<string> OnClassSkillSelected;
         public event Action<int> OnSpellPowerLevelSelected;
         public event Action<string> OnCombatPartyAllyClicked;
         public event Action<string, string, string> OnHotbarSlotHovered;
@@ -506,6 +527,12 @@ namespace Realmz.Game
         public event Action OnReviveAtShrineRequested;
         public event Action OnVictoryLevelUpPopped;
 
+        public event Action OnToggleQuestJournalRequested;
+        public event Action OnAcceptStoryQuestRequested;
+        public event Action OnTurnInStoryQuestRequested;
+        public event Action<string> OnAcceptBountyRequested;
+        public event Action<string> OnTurnInBountyRequested;
+
         public bool SkipAnimations { get; set; }
 
         public bool IsPartyOpen => _partyDrawerRoot != null && _partyDrawerRoot.activeSelf;
@@ -515,7 +542,7 @@ namespace Realmz.Game
         public bool IsSettingsOpen => _settingsModalRoot != null && _settingsModalRoot.activeSelf;
         public bool IsSettingsModalOpen => IsSettingsOpen;
         public bool IsQuickResolveOpen => _quickResolveModalRoot != null && _quickResolveModalRoot.activeSelf;
-        public bool IsModalOpen => IsPartyOpen || IsShopOpen || IsTempleOpen || IsOutcomeOpen || IsSettingsOpen || IsQuickResolveOpen || IsLevelUpModalOpen || IsEncounterInterceptOpen;
+        public bool IsModalOpen => IsPartyOpen || IsShopOpen || IsTempleOpen || IsOutcomeOpen || IsSettingsOpen || IsQuickResolveOpen || IsLevelUpModalOpen || IsEncounterInterceptOpen || IsScenarioEventModalOpen || IsQuestJournalOpen;
         public bool IsAnyModalOpen => IsModalOpen;
         public bool IsDevToolsVisible => _isDevToolsVisible;
         public bool IsCursorTooltipActive => _cursorTooltipRoot != null && _cursorTooltipRoot.activeSelf;
@@ -662,6 +689,8 @@ namespace Realmz.Game
             BuildSettingsModal(_canvas.transform);
             BuildQuickResolveModal(_canvas.transform);
             BuildEncounterInterceptModal(_canvas.transform);
+            BuildScenarioEventModal(_canvas.transform);
+            BuildQuestJournalModal(_canvas.transform);
             BuildOutcomeModal(_canvas.transform);
             BuildLevelUpModal(_canvas.transform);
             BuildToastBanner(_canvas.transform);
@@ -673,6 +702,8 @@ namespace Realmz.Game
             _settingsModalRoot.SetActive(false);
             _quickResolveModalRoot.SetActive(false);
             if (_encounterInterceptModalRoot != null) _encounterInterceptModalRoot.SetActive(false);
+            if (_scenarioEventModalRoot != null) _scenarioEventModalRoot.SetActive(false);
+            if (_questJournalModalRoot != null) _questJournalModalRoot.SetActive(false);
             _outcomeModalRoot.SetActive(false);
             _toastRoot.SetActive(false);
             SyncModalScrim();
@@ -722,6 +753,8 @@ namespace Realmz.Game
                 _settingsModalRoot,
                 _quickResolveModalRoot,
                 _encounterInterceptModalRoot,
+                _scenarioEventModalRoot,
+                _questJournalModalRoot,
                 _outcomeModalRoot,
                 _levelUpModalRoot,
                 _diceRollModalRoot
@@ -877,6 +910,8 @@ namespace Realmz.Game
                 if (_templeModalRoot != null) _templeModalRoot.SetActive(false);
                 if (_quickResolveModalRoot != null) _quickResolveModalRoot.SetActive(false);
                 if (_encounterInterceptModalRoot != null) _encounterInterceptModalRoot.SetActive(false);
+                if (_scenarioEventModalRoot != null) _scenarioEventModalRoot.SetActive(false);
+                if (_questJournalModalRoot != null) _questJournalModalRoot.SetActive(false);
                 _quitConfirmArmed = false;
                 RefreshSettingsModalControls();
                 _settingsModalRoot.SetActive(true);
@@ -952,6 +987,8 @@ namespace Realmz.Game
             if (_templeModalRoot != null) _templeModalRoot.SetActive(false);
             if (_settingsModalRoot != null) _settingsModalRoot.SetActive(false);
             if (_encounterInterceptModalRoot != null) _encounterInterceptModalRoot.SetActive(false);
+            if (_scenarioEventModalRoot != null) _scenarioEventModalRoot.SetActive(false);
+            if (_questJournalModalRoot != null) _questJournalModalRoot.SetActive(false);
 
             _quickResolveTitle.text = string.IsNullOrWhiteSpace(encounterTitle) ? "Encounter Ahead" : encounterTitle;
             _quickResolveSummary.text = string.IsNullOrWhiteSpace(summaryText)
@@ -1004,6 +1041,8 @@ namespace Realmz.Game
                 if (_templeModalRoot != null) _templeModalRoot.SetActive(false);
                 if (_settingsModalRoot != null) _settingsModalRoot.SetActive(false);
                 if (_encounterInterceptModalRoot != null) _encounterInterceptModalRoot.SetActive(false);
+                if (_scenarioEventModalRoot != null) _scenarioEventModalRoot.SetActive(false);
+                if (_questJournalModalRoot != null) _questJournalModalRoot.SetActive(false);
             }
 
             _partyDrawerRoot.SetActive(nextState);
@@ -1026,8 +1065,11 @@ namespace Realmz.Game
             if (_settingsModalRoot != null) _settingsModalRoot.SetActive(false);
             if (_quickResolveModalRoot != null) _quickResolveModalRoot.SetActive(false);
             if (_encounterInterceptModalRoot != null) _encounterInterceptModalRoot.SetActive(false);
+            if (_scenarioEventModalRoot != null) _scenarioEventModalRoot.SetActive(false);
+            if (_questJournalModalRoot != null) _questJournalModalRoot.SetActive(false);
             if (_outcomeModalRoot != null) _outcomeModalRoot.SetActive(false);
             if (_levelUpModalRoot != null) _levelUpModalRoot.SetActive(false);
+            _onScenarioEventClosed = null;
             _quitConfirmArmed = false;
             SyncModalScrim();
         }
@@ -1062,6 +1104,14 @@ namespace Realmz.Game
             if (_encounterInterceptModalRoot != null)
             {
                 _encounterInterceptModalRoot.SetActive(false);
+            }
+            if (_scenarioEventModalRoot != null)
+            {
+                _scenarioEventModalRoot.SetActive(false);
+            }
+            if (_questJournalModalRoot != null)
+            {
+                _questJournalModalRoot.SetActive(false);
             }
 
             if (_shopAffordableToggle != null)
@@ -1114,6 +1164,14 @@ namespace Realmz.Game
             if (_encounterInterceptModalRoot != null)
             {
                 _encounterInterceptModalRoot.SetActive(false);
+            }
+            if (_scenarioEventModalRoot != null)
+            {
+                _scenarioEventModalRoot.SetActive(false);
+            }
+            if (_questJournalModalRoot != null)
+            {
+                _questJournalModalRoot.SetActive(false);
             }
 
             _templeModalRoot.SetActive(true);
@@ -1334,6 +1392,32 @@ namespace Realmz.Game
             }
 
             RefreshEncounterDirectorExploreHud(session);
+
+            _cachedJournalSession = session;
+            ActiveQuestObjective trackedObjective = session.QuestJournal.GetPrimaryTrackedObjective(session.CurrentMap != null ? session.CurrentMap.MapId : "land_0");
+            if (_questTrackerTitleLabel != null)
+            {
+                string nextTrackerTitle = trackedObjective.Status == QuestStatus.ReadyToTurnIn
+                    ? "[J] " + trackedObjective.Title + " (Ready!)"
+                    : "[J] " + trackedObjective.Title;
+                if (!string.Equals(_questTrackerTitleLabel.text, nextTrackerTitle, StringComparison.Ordinal))
+                {
+                    _questTrackerTitleLabel.text = nextTrackerTitle;
+                }
+                _questTrackerTitleLabel.color = BywaterUiHelpers.BrassHighlight;
+            }
+            if (_questTrackerObjectiveLabel != null)
+            {
+                string nextTrackerObj = trackedObjective.ObjectiveText ?? string.Empty;
+                if (!string.Equals(_questTrackerObjectiveLabel.text, nextTrackerObj, StringComparison.Ordinal))
+                {
+                    _questTrackerObjectiveLabel.text = nextTrackerObj;
+                }
+            }
+            if (IsQuestJournalOpen)
+            {
+                RefreshQuestJournalModal(session, bundle);
+            }
 
             // Update 6 party strip cards (only touch TMP/RectTransform when stats/selection changed)
             IReadOnlyList<PartyMemberState> members = session.Party.Members;
@@ -2196,7 +2280,8 @@ namespace Realmz.Game
             CombatActionMode activeMode,
             int selectedSpellId,
             string speedLabel,
-            int spellPowerLevel = 1)
+            int spellPowerLevel = 1,
+            string selectedClassSkillId = null)
         {
             if (!_uiBuilt || combat == null)
             {
@@ -2320,6 +2405,7 @@ namespace Realmz.Game
             }
 
             RefreshContextualHotbar(combat, bundle, actor, isHeroTurn, activeMode, selectedSpellId);
+            RefreshClassSkillSlots(combat, actor, isHeroTurn, activeMode, selectedClassSkillId);
 
             if (_combatDarknessBadge != null)
             {
@@ -2368,11 +2454,21 @@ namespace Realmz.Game
                     }
                 }
             }
+            string selectedClassSkillName = null;
+            if (activeMode == CombatActionMode.ClassSkill && !string.IsNullOrWhiteSpace(selectedClassSkillId))
+            {
+                ClassSkillDefinition activeSkillDef = ClassSkillCatalog.GetById(selectedClassSkillId);
+                if (activeSkillDef != null)
+                {
+                    selectedClassSkillName = activeSkillDef.Name;
+                }
+            }
             SetCombatTargetingBanner(
                 isHeroTurn ? activeMode : CombatActionMode.Smart,
                 selectedSpellName,
                 spellPowerLevel,
-                maxAffordablePower);
+                maxAffordablePower,
+                selectedClassSkillName);
 
             // 4. Bottom-Right 3-Line Ticker + Expandable 40-Row History Drawer
             if (_lastLogSession != combat || combat.Log.Count != _lastLogCount)
@@ -3107,21 +3203,16 @@ namespace Realmz.Game
             }
             if (_combatShoveSwiftBadgeBg != null)
             {
+                Color badgeTint = hasShoveAp
+                    ? new Color(0.32f, 0.22f, 0.04f, 0.92f)
+                    : new Color(0.10f, 0.12f, 0.18f, 0.85f);
                 if (BywaterUiHelpers.HasChromeSprites)
                 {
-                    _combatShoveSwiftBadgeBg.sprite = hasShoveAp
-                        ? (BywaterUiHelpers.ButtonGoldSprite ?? BywaterUiHelpers.StoneBarSprite)
-                        : (BywaterUiHelpers.StoneWellSprite ?? BywaterUiHelpers.StoneBarSprite);
+                    _combatShoveSwiftBadgeBg.sprite = BywaterUiHelpers.TintPanelSprite ?? BywaterUiHelpers.StoneBarSprite;
                     _combatShoveSwiftBadgeBg.type = Image.Type.Sliced;
                     _combatShoveSwiftBadgeBg.pixelsPerUnitMultiplier = BywaterUiHelpers.ChromePpuMultiplier;
-                    _combatShoveSwiftBadgeBg.color = Color.white;
                 }
-                else
-                {
-                    _combatShoveSwiftBadgeBg.color = hasShoveAp
-                        ? new Color(0.32f, 0.22f, 0.04f, 0.96f)
-                        : new Color(0.10f, 0.12f, 0.18f, 0.90f);
-                }
+                _combatShoveSwiftBadgeBg.color = badgeTint;
                 BywaterUiHelpers.SetBorderColor(_combatShoveSwiftBadgeBg.transform, hasShoveAp ? BywaterUiHelpers.BrassHighlight : BywaterUiHelpers.MutedSlate);
             }
 
@@ -3212,6 +3303,320 @@ namespace Realmz.Game
             BywaterUiHelpers.SetButtonColors(slot.Button, selected);
             slot.Root.SetActive(true);
             _visibleHotbarActionIds.Add(actionId);
+        }
+
+        private void BuildClassSkillsBar(Transform parent)
+        {
+            RectTransform barRt = BywaterUiHelpers.CreatePanel(parent, "ClassSkillsBar", BywaterUiHelpers.PanelDarkBg, withBrassOutline: true, outlinePx: 1.5f);
+            _classSkillsBarRoot = barRt.gameObject;
+            barRt.anchorMin = new Vector2(0f, 0f);
+            barRt.anchorMax = new Vector2(0f, 0f);
+            barRt.pivot = new Vector2(0f, 0f);
+            barRt.anchoredPosition = new Vector2(14f, 104f);
+            barRt.sizeDelta = new Vector2(880f, 44f);
+
+            HorizontalLayoutGroup hlg = barRt.gameObject.AddComponent<HorizontalLayoutGroup>();
+            hlg.padding = new RectOffset(8, 8, 4, 4);
+            hlg.spacing = 6f;
+            hlg.childControlWidth = true;
+            hlg.childControlHeight = true;
+            hlg.childForceExpandWidth = false;
+            hlg.childAlignment = TextAnchor.MiddleLeft;
+
+            ContentSizeFitter csf = barRt.gameObject.AddComponent<ContentSizeFitter>();
+            csf.horizontalFit = ContentSizeFitter.FitMode.PreferredSize;
+            csf.verticalFit = ContentSizeFitter.FitMode.Unconstrained;
+
+            TextMeshProUGUI hdr = BywaterUiHelpers.CreateLabel(
+                barRt,
+                "ClassSkillsHeader",
+                "Skills",
+                _font,
+                15f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Bold,
+                wrap: false);
+            BywaterUiHelpers.AddTextDropShadow(hdr);
+            LayoutElement hdrLe = hdr.gameObject.AddComponent<LayoutElement>();
+            hdrLe.preferredWidth = 52f;
+            hdrLe.preferredHeight = 34f;
+
+            _classSkillSlots.Clear();
+            for (int i = 0; i < 3; i++)
+            {
+                RectTransform btnRt = BywaterUiHelpers.CreatePanel(barRt, $"ClassSkillBtn_{i}", BywaterUiHelpers.ButtonBg, withBrassOutline: true, outlinePx: 1.2f);
+                LayoutElement btnLe = btnRt.gameObject.AddComponent<LayoutElement>();
+                btnLe.preferredWidth = 276f;
+                btnLe.preferredHeight = 36f;
+
+                Image bg = btnRt.GetComponent<Image>();
+                BywaterUiHelpers.ApplySurfaceState(bg, false, isButton: true);
+                Button btn = btnRt.gameObject.AddComponent<Button>();
+                btn.targetGraphic = bg;
+                ColorBlock colors = btn.colors;
+                colors.normalColor = Color.white;
+                colors.highlightedColor = new Color(1.16f, 1.08f, 0.92f, 1f);
+                colors.pressedColor = new Color(0.84f, 0.78f, 0.68f, 1f);
+                colors.disabledColor = new Color(0.55f, 0.55f, 0.58f, 0.65f);
+                colors.colorMultiplier = BywaterUiHelpers.ChromePpuMultiplier;
+                btn.colors = colors;
+
+                HorizontalLayoutGroup bHlg = btnRt.gameObject.AddComponent<HorizontalLayoutGroup>();
+                bHlg.padding = new RectOffset(7, 6, 3, 3);
+                bHlg.spacing = 6f;
+                bHlg.childControlWidth = true;
+                bHlg.childControlHeight = true;
+                bHlg.childForceExpandWidth = false;
+                bHlg.childAlignment = TextAnchor.MiddleLeft;
+
+                Image iconImg = BywaterUiHelpers.CreateImage(btnRt, "Icon", LoadHotbarIcon("sword"), Color.white, preserveAspect: true);
+                iconImg.raycastTarget = false;
+                LayoutElement iconLe = iconImg.gameObject.AddComponent<LayoutElement>();
+                iconLe.preferredWidth = 24f;
+                iconLe.preferredHeight = 24f;
+
+                TextMeshProUGUI nameLbl = BywaterUiHelpers.CreateLabel(
+                    btnRt,
+                    "SkillName",
+                    string.Empty,
+                    _font,
+                    15f,
+                    BywaterUiHelpers.ParchmentText,
+                    TextAlignmentOptions.MidlineLeft,
+                    FontStyles.Bold,
+                    wrap: false);
+                nameLbl.enableAutoSizing = true;
+                nameLbl.fontSizeMin = 11.5f;
+                nameLbl.fontSizeMax = 15f;
+                nameLbl.overflowMode = TextOverflowModes.Truncate;
+                BywaterUiHelpers.AddTextDropShadow(nameLbl);
+                nameLbl.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+                RectTransform badgeRt = BywaterUiHelpers.CreatePanel(
+                    btnRt,
+                    "CostBadge",
+                    new Color(0.24f, 0.17f, 0.04f, 0.95f),
+                    withBrassOutline: true,
+                    outlinePx: 1f);
+                Image badgeBg = badgeRt.GetComponent<Image>();
+                badgeBg.raycastTarget = false;
+                LayoutElement badgeLe = badgeRt.gameObject.AddComponent<LayoutElement>();
+                badgeLe.preferredWidth = 86f;
+                badgeLe.preferredHeight = 26f;
+
+                TextMeshProUGUI badgeLbl = BywaterUiHelpers.CreateLabel(
+                    badgeRt,
+                    "CostBadgeText",
+                    "2 AP",
+                    _font,
+                    15f,
+                    BywaterUiHelpers.BrassHighlight,
+                    TextAlignmentOptions.Center,
+                    FontStyles.Bold,
+                    wrap: false);
+                badgeLbl.enableAutoSizing = true;
+                badgeLbl.fontSizeMin = 11f;
+                badgeLbl.fontSizeMax = 15f;
+                badgeLbl.overflowMode = TextOverflowModes.Truncate;
+                badgeLbl.rectTransform.anchorMin = Vector2.zero;
+                badgeLbl.rectTransform.anchorMax = Vector2.one;
+                badgeLbl.rectTransform.offsetMin = new Vector2(3f, 0f);
+                badgeLbl.rectTransform.offsetMax = new Vector2(-3f, 0f);
+
+                ClassSkillSlotRefs slotRef = new ClassSkillSlotRefs
+                {
+                    Root = btnRt.gameObject,
+                    Button = btn,
+                    Background = bg,
+                    Icon = iconImg,
+                    NameText = nameLbl,
+                    CostBadgeBg = badgeBg,
+                    CostBadgeText = badgeLbl
+                };
+
+                btn.onClick.AddListener(() =>
+                {
+                    if (!string.IsNullOrEmpty(slotRef.BoundSkillId))
+                    {
+                        OnClassSkillSelected?.Invoke(slotRef.BoundSkillId);
+                    }
+                });
+
+                HoverRelay relay = btnRt.gameObject.AddComponent<HoverRelay>();
+                relay.OnEnter = () =>
+                {
+                    if (!string.IsNullOrEmpty(slotRef.TooltipTitle))
+                    {
+                        OnHotbarSlotHovered?.Invoke($"skill:{slotRef.BoundSkillId}", slotRef.TooltipTitle, slotRef.TooltipBody);
+                        SetCombatHoverPreview(slotRef.TooltipTitle, slotRef.TooltipBody, null);
+                    }
+                };
+                relay.OnExit = () =>
+                {
+                    OnHotbarSlotHoverExited?.Invoke();
+                    ClearCombatHoverPreview();
+                };
+
+                btnRt.gameObject.SetActive(false);
+                _classSkillSlots.Add(slotRef);
+            }
+
+            _classSkillsBarRoot.SetActive(false);
+        }
+
+        private void RefreshClassSkillSlots(
+            TacticalCombatSession combat,
+            CombatantState actor,
+            bool isHeroTurn,
+            CombatActionMode activeMode,
+            string selectedClassSkillId)
+        {
+            if (_classSkillsBarRoot == null || _classSkillSlots.Count == 0)
+            {
+                return;
+            }
+
+            if (combat == null ||
+                combat.Phase == CombatPhase.Deployment ||
+                actor == null ||
+                !actor.IsAlive ||
+                actor.Side != CombatSide.Hero ||
+                actor.ActiveClassSkillIds == null ||
+                actor.ActiveClassSkillIds.Count == 0)
+            {
+                for (int i = 0; i < _classSkillSlots.Count; i++)
+                {
+                    _classSkillSlots[i].Root.SetActive(false);
+                }
+                _classSkillsBarRoot.SetActive(false);
+                return;
+            }
+
+            bool usesAp = actor.Economy.UsesApForActions;
+            int shown = 0;
+            for (int i = 0; i < actor.ActiveClassSkillIds.Count && shown < _classSkillSlots.Count; i++)
+            {
+                ClassSkillDefinition skill = ClassSkillCatalog.GetById(actor.ActiveClassSkillIds[i]);
+                if (skill == null)
+                {
+                    continue;
+                }
+
+                ClassSkillSlotRefs slot = _classSkillSlots[shown++];
+                int cd = actor.SkillCooldowns.TryGetValue(skill.SkillId, out int rem) ? rem : 0;
+                bool enoughAp = usesAp
+                    ? actor.Economy.HasApFor(skill.ApCost)
+                    : actor.Economy.HasSlot(skill.ApCost <= 2 ? CombatActionSlot.BonusAction : CombatActionSlot.MainAction);
+                bool enoughSp = actor.Sp >= skill.SpCost;
+                bool interactable = isHeroTurn && cd == 0 && enoughAp && enoughSp;
+                bool isSelected = isHeroTurn &&
+                                  activeMode == CombatActionMode.ClassSkill &&
+                                  string.Equals(skill.SkillId, selectedClassSkillId, StringComparison.OrdinalIgnoreCase);
+
+                slot.BoundSkillId = skill.SkillId;
+                slot.NameText.text = skill.Name;
+                slot.NameText.color = interactable ? BywaterUiHelpers.ParchmentText : BywaterUiHelpers.MutedSlate;
+                slot.Icon.sprite = ResolveClassSkillSprite(skill);
+                slot.Icon.color = interactable ? Color.white : new Color(0.55f, 0.55f, 0.60f, 0.85f);
+
+                if (cd > 0)
+                {
+                    slot.CostBadgeText.text = $"CD {cd}";
+                    slot.CostBadgeText.color = BywaterUiHelpers.DangerRed;
+                    if (slot.CostBadgeBg != null)
+                    {
+                        slot.CostBadgeBg.color = new Color(0.24f, 0.06f, 0.07f, 0.95f);
+                        BywaterUiHelpers.SetBorderColor(slot.CostBadgeBg.transform, BywaterUiHelpers.DangerRed);
+                    }
+                }
+                else
+                {
+                    slot.CostBadgeText.text = skill.SpCost > 0
+                        ? $"{skill.ApCost}AP {skill.SpCost}SP"
+                        : $"{skill.ApCost} AP";
+                    slot.CostBadgeText.color = interactable
+                        ? (skill.SpCost > 0 ? BywaterUiHelpers.InfoCyan : BywaterUiHelpers.BrassHighlight)
+                        : BywaterUiHelpers.MutedSlate;
+                    if (slot.CostBadgeBg != null)
+                    {
+                        slot.CostBadgeBg.color = new Color(0.24f, 0.17f, 0.04f, 0.95f);
+                        BywaterUiHelpers.SetBorderColor(slot.CostBadgeBg.transform, interactable ? BywaterUiHelpers.BrassHighlight : BywaterUiHelpers.MutedSlate);
+                    }
+                }
+
+                string spPart = skill.SpCost > 0 ? $" | {skill.SpCost} SP" : string.Empty;
+                string shieldNote = skill.ShieldDamageBonus > 0
+                    ? $" | Shield Break +{skill.ShieldDamageBonus} extra ({1 + skill.ShieldDamageBonus} on Weakness)"
+                    : string.Empty;
+                string diceNote = !string.IsNullOrWhiteSpace(skill.EffectDice) ? $" | Dice {skill.EffectDice}" : string.Empty;
+                string cdNote = cd > 0
+                    ? $"\nCooldown: {cd} round(s) remaining."
+                    : (skill.CooldownRounds > 0 ? $"\nCooldown: {skill.CooldownRounds} round(s)." : string.Empty);
+
+                slot.TooltipTitle = $"{skill.Name} [{skill.ApCost} AP{spPart}]";
+                slot.TooltipBody =
+                    $"Tag: {skill.DamageTag} | {skill.TargetMode} | Range {skill.MinRange}-{skill.MaxRange}{diceNote}{shieldNote}\n" +
+                    $"{skill.Description}{cdNote}";
+
+                slot.Button.interactable = interactable;
+                BywaterUiHelpers.SetButtonColors(slot.Button, isSelected);
+                slot.Root.SetActive(true);
+                _visibleHotbarActionIds.Add($"skill:{skill.SkillId}");
+            }
+
+            for (int i = shown; i < _classSkillSlots.Count; i++)
+            {
+                _classSkillSlots[i].Root.SetActive(false);
+            }
+
+            _classSkillsBarRoot.SetActive(shown > 0);
+        }
+
+        private Sprite ResolveClassSkillSprite(ClassSkillDefinition skill)
+        {
+            if (skill == null)
+            {
+                return LoadHotbarIcon("sword");
+            }
+
+            string key;
+            switch (skill.EffectKind)
+            {
+                case ClassSkillEffectKind.TauntBuff:
+                case ClassSkillEffectKind.AllyWard:
+                    key = "guard";
+                    break;
+                case ClassSkillEffectKind.PurifyHeal:
+                    key = "heal";
+                    break;
+                case ClassSkillEffectKind.FrostControl:
+                    key = "ice";
+                    break;
+                case ClassSkillEffectKind.ArcLightning:
+                    key = "lightning";
+                    break;
+                case ClassSkillEffectKind.PinningShot:
+                    key = "bow";
+                    break;
+                case ClassSkillEffectKind.SneakBackstab:
+                case ClassSkillEffectKind.PoisonStrike:
+                    key = "dagger";
+                    break;
+                case ClassSkillEffectKind.SmokeEvade:
+                    key = "shove";
+                    break;
+                case ClassSkillEffectKind.HolySmite:
+                case ClassSkillEffectKind.TurnUndead:
+                case ClassSkillEffectKind.ArcaneDispel:
+                    key = "staff";
+                    break;
+                default:
+                    key = "sword";
+                    break;
+            }
+
+            return LoadHotbarIcon(key);
         }
 
         private static string ResolveEquippedWeaponLabel(
@@ -3892,7 +4297,7 @@ namespace Realmz.Game
             return ($"Party Fatigue: {pct}% ({party.FatigueState})", statusLine + sentryLine);
         }
 
-        public void SetCombatTargetingBanner(CombatActionMode mode, string spellName = null, int powerLevel = 1, int maxAffordablePower = 3)
+        public void SetCombatTargetingBanner(CombatActionMode mode, string spellName = null, int powerLevel = 1, int maxAffordablePower = 3, string classSkillName = null)
         {
             if (!_uiBuilt || _targetingBannerRoot == null || _targetingBannerText == null)
             {
@@ -3906,6 +4311,13 @@ namespace Realmz.Game
                     _targetingBannerRoot.SetActive(false);
                 }
                 return;
+            }
+
+            RectTransform bannerRt = _targetingBannerRoot.GetComponent<RectTransform>();
+            if (bannerRt != null)
+            {
+                float targetY = (_classSkillsBarRoot != null && _classSkillsBarRoot.activeSelf) ? 156f : 108f;
+                bannerRt.anchoredPosition = new Vector2(-180f, targetY);
             }
 
             int clampedPower = Mathf.Clamp(powerLevel, 1, TacticalCombatSession.MaxSpellPowerLevel);
@@ -3928,6 +4340,11 @@ namespace Realmz.Game
                     string powerTag = clampedPower > 1 ? $" [{clampedPower}x]" : string.Empty;
                     msg = $"Spell ({label}{powerTag}) - Click target, or Right-Click / [Esc] to Move";
                     accent = BywaterUiHelpers.InfoCyan;
+                    break;
+                case CombatActionMode.ClassSkill:
+                    string skillLabel = string.IsNullOrWhiteSpace(classSkillName) ? "Class Skill" : classSkillName;
+                    msg = $"Skill ({skillLabel}) - Click target, or Right-Click / [Esc] to Move";
+                    accent = BywaterUiHelpers.BrassHighlight;
                     break;
                 case CombatActionMode.Shove:
                     msg = "Shove Mode [2 AP] - Click adjacent unit, or Right-Click / [Esc] to Move";
@@ -4000,6 +4417,7 @@ namespace Realmz.Game
                     if (_shopModalRoot != null) _shopModalRoot.SetActive(false);
                     if (_templeModalRoot != null) _templeModalRoot.SetActive(false);
                     if (_quickResolveModalRoot != null) _quickResolveModalRoot.SetActive(false);
+                    if (_questJournalModalRoot != null) _questJournalModalRoot.SetActive(false);
                     SyncModalScrim();
                 }
                 else
@@ -4391,6 +4809,59 @@ namespace Realmz.Game
             BywaterUiHelpers.AddTextDropShadow(_hoverCoordText);
             _hoverDetailText = BywaterUiHelpers.CreateLabel(hoverChip, "HoverDetail", "Click to move", _font, 15f, BywaterUiHelpers.MutedSlate, TextAlignmentOptions.MidlineLeft, wrap: true);
             _hoverDetailText.overflowMode = TextOverflowModes.Truncate;
+
+            // Quest Tracker Pill (top-right directly below TopHudBar)
+            RectTransform pill = BywaterUiHelpers.CreatePanel(_exploreRoot.transform, "QuestTrackerPill", BywaterUiHelpers.PanelDarkBg, withBrassOutline: true, outlinePx: 1.5f);
+            pill.anchorMin = new Vector2(1f, 1f);
+            pill.anchorMax = new Vector2(1f, 1f);
+            pill.pivot = new Vector2(1f, 1f);
+            pill.anchoredPosition = new Vector2(-14f, -54f);
+            pill.sizeDelta = new Vector2(396f, 82f);
+
+            Button trackerBtn = pill.gameObject.AddComponent<Button>();
+            trackerBtn.targetGraphic = pill.GetComponent<Image>();
+            ColorBlock trackerColors = trackerBtn.colors;
+            trackerColors.normalColor = Color.white;
+            trackerColors.highlightedColor = new Color(1.12f, 1.06f, 0.92f, 1f);
+            trackerColors.pressedColor = new Color(0.86f, 0.80f, 0.70f, 1f);
+            trackerColors.colorMultiplier = 1f;
+            trackerBtn.colors = trackerColors;
+            trackerBtn.onClick.AddListener(() => OnToggleQuestJournalRequested?.Invoke());
+
+            VerticalLayoutGroup pillVlg = pill.gameObject.AddComponent<VerticalLayoutGroup>();
+            pillVlg.padding = new RectOffset(10, 10, 6, 6);
+            pillVlg.spacing = 2f;
+            pillVlg.childControlWidth = true;
+            pillVlg.childControlHeight = true;
+            pillVlg.childForceExpandWidth = true;
+            pillVlg.childForceExpandHeight = false;
+
+            _questTrackerTitleLabel = BywaterUiHelpers.CreateDisplayLabel(
+                pill,
+                "QuestTrackerTitle",
+                "[J] Shadow Beneath Bywater",
+                _font,
+                15.5f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Bold,
+                wrap: false);
+            _questTrackerTitleLabel.overflowMode = TextOverflowModes.Truncate;
+            _questTrackerTitleLabel.gameObject.AddComponent<LayoutElement>().preferredHeight = 24f;
+
+            _questTrackerObjectiveLabel = BywaterUiHelpers.CreateLabel(
+                pill,
+                "QuestTrackerObjective",
+                "Inspect Magistrate's Dispatch (16, 8)",
+                _font,
+                15f,
+                BywaterUiHelpers.ParchmentText,
+                TextAlignmentOptions.TopLeft,
+                wrap: true);
+            _questTrackerObjectiveLabel.overflowMode = TextOverflowModes.Truncate;
+            _questTrackerObjectiveLabel.gameObject.AddComponent<LayoutElement>().preferredHeight = 40f;
+
+            AttachTooltipCallbacks(pill.gameObject, () => ("Quest Journal [J]", "Click or press [J] to inspect the Story Quest and Bywater Notice Board Bounties."));
 
             // Explore Bottom Party Strip (6 Hero Cards)
             RectTransform strip = BywaterUiHelpers.CreatePanel(_exploreRoot.transform, "ExplorePartyStrip", BywaterUiHelpers.PanelBg, withBrassOutline: true, outlinePx: 1.5f);
@@ -5788,7 +6259,7 @@ namespace Realmz.Game
             AttachHoverTooltip(_combatTorchBtn.gameObject, "torch", "Light Torch [2 AP]", "Ignite a Torch from party stash (+2h 00m) to illuminate darkness. Cost: 2 AP.");
             _combatTorchBtn.gameObject.SetActive(false);
 
-            _combatShoveBtn = AddShoveCombatButton(actionBar, "ShoveBtn", 82f, () => OnCombatModeSelected?.Invoke(CombatActionMode.Shove), out _combatShoveBtnIcon);
+            _combatShoveBtn = AddCombatSkillButton(actionBar, "ShoveBtn", "shove", "Shove [V]", 82f, () => OnCombatModeSelected?.Invoke(CombatActionMode.Shove), out _combatShoveBtnIcon, out _combatShoveSwiftBadgeText, out _combatShoveSwiftBadgeBg, "2 AP");
             AttachHoverTooltip(_combatShoveBtn.gameObject, "shove", "Shove [V] [2 AP]", "Push an adjacent enemy 1 tile (off ledges or into walls). Cost: 2 AP.");
 
             _combatGuardBtn = AddCombatSkillButton(actionBar, "GuardBtn", "guard", "Guard", 78f, () => OnGuardRequested?.Invoke(), out _combatGuardBtnIcon, out _combatGuardApBadgeText, out _combatGuardApBadgeBg, "2 AP");
@@ -5796,6 +6267,8 @@ namespace Realmz.Game
 
             _combatEndTurnBtn = AddCombatSkillButton(actionBar, "EndTurnBtn", "end_turn", "End Turn", 84f, () => OnEndTurnRequested?.Invoke(), out _combatEndTurnBtnIcon, out _, out _, null);
             AttachHoverTooltip(_combatEndTurnBtn.gameObject, "end_turn", "End Turn [Space]", "Finish the current hero's turn.");
+
+            BuildClassSkillsBar(_combatRoot.transform);
 
             // Pre-Battle Deployment Phase Banner + [Start Battle] CTA Button
             RectTransform deployRt = BywaterUiHelpers.CreatePanel(_combatRoot.transform, "DeploymentBanner", BywaterUiHelpers.PanelDarkBg, withBrassOutline: true, outlinePx: 1.8f);
@@ -6056,6 +6529,10 @@ namespace Realmz.Game
                 {
                     OnSpellSelected?.Invoke(slotRef.BoundSpellId);
                 }
+                else if (slotRef.BoundMode == CombatActionMode.ClassSkill && !string.IsNullOrEmpty(slotRef.BoundClassSkillId))
+                {
+                    OnClassSkillSelected?.Invoke(slotRef.BoundClassSkillId);
+                }
                 else
                 {
                     OnCombatModeSelected?.Invoke(slotRef.BoundMode);
@@ -6099,119 +6576,6 @@ namespace Realmz.Game
                 OnHotbarSlotHoverExited?.Invoke();
                 ClearCombatHoverPreview();
             };
-        }
-
-        private Button AddShoveCombatButton(
-            Transform parent,
-            string name,
-            float width,
-            UnityEngine.Events.UnityAction onClick,
-            out Image iconImg)
-        {
-            GameObject go = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(Button));
-            go.transform.SetParent(parent, false);
-
-            Image img = go.GetComponent<Image>();
-            BywaterUiHelpers.ApplySurfaceState(img, false, isButton: true);
-
-            RectTransform btnRt = go.GetComponent<RectTransform>();
-            if (!BywaterUiHelpers.HasChromeSprites)
-            {
-                BywaterUiHelpers.AddBrassBorder(btnRt, BywaterUiHelpers.BrassAccent, 1.2f);
-            }
-
-            Button btn = go.GetComponent<Button>();
-            btn.targetGraphic = img;
-            ColorBlock colors = btn.colors;
-            colors.normalColor = Color.white;
-            colors.highlightedColor = new Color(1.16f, 1.08f, 0.92f, 1f);
-            colors.pressedColor = new Color(0.84f, 0.78f, 0.68f, 1f);
-            colors.disabledColor = new Color(0.55f, 0.55f, 0.58f, 0.65f);
-            colors.colorMultiplier = BywaterUiHelpers.ChromePpuMultiplier;
-            btn.colors = colors;
-            if (onClick != null)
-            {
-                btn.onClick.AddListener(onClick);
-            }
-
-            LayoutElement le = go.AddComponent<LayoutElement>();
-            le.preferredWidth = width;
-            le.preferredHeight = 68f;
-
-            VerticalLayoutGroup vlg = go.AddComponent<VerticalLayoutGroup>();
-            vlg.padding = new RectOffset(4, 4, 3, 3);
-            vlg.spacing = 2f;
-            vlg.childControlWidth = true;
-            vlg.childControlHeight = true;
-            vlg.childForceExpandWidth = true;
-            vlg.childForceExpandHeight = false;
-            vlg.childAlignment = TextAnchor.MiddleCenter;
-
-            GameObject topRow = new GameObject("TopRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
-            topRow.transform.SetParent(go.transform, false);
-            topRow.AddComponent<LayoutElement>().preferredHeight = 28f;
-            HorizontalLayoutGroup topHlg = topRow.GetComponent<HorizontalLayoutGroup>();
-            topHlg.spacing = 4f;
-            topHlg.childControlWidth = true;
-            topHlg.childControlHeight = true;
-            topHlg.childForceExpandWidth = false;
-            topHlg.childForceExpandHeight = false;
-            topHlg.childAlignment = TextAnchor.MiddleCenter;
-
-            iconImg = BywaterUiHelpers.CreateImage(topRow.transform, "Icon", LoadHotbarIcon("shove"), Color.white, preserveAspect: true);
-            iconImg.raycastTarget = false;
-            LayoutElement iconLe = iconImg.gameObject.AddComponent<LayoutElement>();
-            iconLe.preferredWidth = 26f;
-            iconLe.preferredHeight = 26f;
-            iconLe.minWidth = 26f;
-            iconLe.minHeight = 26f;
-            iconLe.flexibleWidth = 0f;
-
-            RectTransform badgeRt = BywaterUiHelpers.CreatePanel(
-                topRow.transform,
-                "SwiftBadge",
-                new Color(0.32f, 0.22f, 0.04f, 0.96f),
-                withBrassOutline: true,
-                outlinePx: 1f);
-            _combatShoveSwiftBadgeBg = badgeRt.GetComponent<Image>();
-            _combatShoveSwiftBadgeBg.raycastTarget = false;
-            BywaterUiHelpers.SetBorderColor(badgeRt, BywaterUiHelpers.BrassHighlight);
-            LayoutElement badgeLe = badgeRt.gameObject.AddComponent<LayoutElement>();
-            badgeLe.preferredWidth = 54f;
-            badgeLe.minWidth = 54f;
-            badgeLe.flexibleWidth = 0f;
-            badgeLe.preferredHeight = 22f;
-
-            _combatShoveSwiftBadgeText = BywaterUiHelpers.CreateLabel(
-                badgeRt,
-                "SwiftBadgeLabel",
-                "2 AP",
-                _font,
-                15f,
-                BywaterUiHelpers.BrassHighlight,
-                TextAlignmentOptions.Center,
-                FontStyles.Bold,
-                wrap: false);
-            BywaterUiHelpers.AddTextDropShadow(_combatShoveSwiftBadgeText);
-            _combatShoveSwiftBadgeText.rectTransform.anchorMin = Vector2.zero;
-            _combatShoveSwiftBadgeText.rectTransform.anchorMax = Vector2.one;
-            _combatShoveSwiftBadgeText.rectTransform.offsetMin = Vector2.zero;
-            _combatShoveSwiftBadgeText.rectTransform.offsetMax = Vector2.zero;
-
-            TextMeshProUGUI mainLbl = BywaterUiHelpers.CreateLabel(
-                go.transform,
-                "Label",
-                "Shove [V]",
-                _font,
-                15f,
-                BywaterUiHelpers.ParchmentText,
-                TextAlignmentOptions.Center,
-                FontStyles.Bold,
-                wrap: false);
-            BywaterUiHelpers.AddTextDropShadow(mainLbl);
-            mainLbl.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
-
-            return btn;
         }
 
         private Button AddCombatSkillButton(

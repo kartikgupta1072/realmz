@@ -59,6 +59,30 @@ namespace RealmzCore.Combat
                     hasPlannedMove: false);
             }
 
+            if (actor.HasActiveTelegraph)
+            {
+                CombatantState? telTarget = !string.IsNullOrWhiteSpace(actor.TelegraphedTargetId)
+                    ? session.GetCombatant(actor.TelegraphedTargetId)
+                    : null;
+                if (telTarget == null || !telTarget.IsAlive)
+                {
+                    List<CombatantState> foes = CollectLivingBySide(
+                        session,
+                        actor.Side == CombatSide.Monster ? CombatSide.Hero : CombatSide.Monster);
+                    telTarget = FindNearestEnemy(actor.Position, foes);
+                }
+
+                return new EnemyIntentPrediction(
+                    actorId: actor.Id,
+                    targetCoord: telTarget?.Position ?? actor.Position,
+                    actionType: actor.TelegraphedSkillName,
+                    actionKind: CombatIntentActionType.MeleeAttack,
+                    targetId: telTarget?.Id ?? string.Empty,
+                    plannedMoveCoord: actor.Position,
+                    hasPlannedMove: false,
+                    telegraphedTiles: telTarget != null ? new[] { telTarget.Position } : Array.Empty<GridCoord>());
+            }
+
             AiDecision decision = ChooseNextDecision(session, actor, dryRun: true);
             return new EnemyIntentPrediction(
                 actorId: actor.Id,
@@ -92,6 +116,11 @@ namespace RealmzCore.Combat
 
             if (!actor.IsConscious)
             {
+                if (actor.HasActiveTelegraph)
+                {
+                    actor.ClearTelegraph();
+                }
+
                 session.AppendLog(actor.Id, actor.Name, "Skip", $"{actor.Name} is incapacitated and cannot act.");
                 session.EndTurn();
                 return new CombatActionResult(true, $"{actor.Name} is incapacitated.");
@@ -104,6 +133,49 @@ namespace RealmzCore.Combat
             {
                 session.EndTurn();
                 return new CombatActionResult(true, $"{actor.Name} has no targets.");
+            }
+
+            if (actor.HasActiveTelegraph)
+            {
+                if (actor.IsBroken || actor.Conditions.Has(CharConditionId.Confused) || actor.Conditions.Has(CharConditionId.RunsAway))
+                {
+                    string interruptedName = actor.TelegraphedSkillName;
+                    actor.ClearTelegraph();
+                    session.AppendLog(actor.Id, actor.Name, "TelegraphCancelled", $"{actor.Name}'s {interruptedName} was interrupted!");
+                }
+                else
+                {
+                    CombatActionResult telRes = ExecuteTelegraphedMove(session, actor, enemies);
+                    if (session.Outcome == CombatOutcome.InProgress &&
+                        string.Equals(session.CurrentActorId, actor.Id, StringComparison.Ordinal))
+                    {
+                        session.EndTurn();
+                    }
+                    return telRes;
+                }
+            }
+
+            if (WeaknessAndBreakHelper.IsTelegraphEligible(actor) &&
+                session.RoundNumber >= 2 &&
+                !actor.IsBroken &&
+                !actor.Conditions.Has(CharConditionId.Confused) &&
+                !actor.Conditions.Has(CharConditionId.RunsAway) &&
+                ShouldTriggerTelegraphThisTurn(session.RoundNumber, session.TurnNumber, actor.Id))
+            {
+                CombatantState? telTarget = FindNearestEnemy(actor.Position, enemies);
+                if (telTarget != null)
+                {
+                    string skillName = WeaknessAndBreakHelper.ChooseTelegraphSkillName(actor);
+                    actor.SetTelegraph(skillName, telTarget.Id);
+                    string telMsg = $"{actor.Name} begins charging {skillName} aimed at {telTarget.Name}!";
+                    session.AppendLog(actor.Id, actor.Name, "Telegraph", telMsg, new[] { telTarget.Id });
+                    if (session.Outcome == CombatOutcome.InProgress &&
+                        string.Equals(session.CurrentActorId, actor.Id, StringComparison.Ordinal))
+                    {
+                        session.EndTurn();
+                    }
+                    return new CombatActionResult(true, telMsg);
+                }
             }
 
             CombatActionResult finalResult = new CombatActionResult(true, $"{actor.Name} holds position.");
@@ -1446,6 +1518,106 @@ namespace RealmzCore.Combat
             }
 
             return best;
+        }
+
+        private static bool ShouldTriggerTelegraphThisTurn(int roundNumber, int turnNumber, string actorId)
+        {
+            unchecked
+            {
+                int hash = (roundNumber * 73856093) ^ (turnNumber * 19349663);
+                if (!string.IsNullOrEmpty(actorId))
+                {
+                    for (int i = 0; i < actorId.Length; i++)
+                    {
+                        hash = (hash * 31) + actorId[i];
+                    }
+                }
+
+                int pct = ((hash & 0x7FFFFFFF) % 100) + 1;
+                return pct <= 30;
+            }
+        }
+
+        private static CombatActionResult ExecuteTelegraphedMove(
+            TacticalCombatSession session,
+            CombatantState actor,
+            List<CombatantState> enemies)
+        {
+            string skillName = actor.TelegraphedSkillName;
+            CombatantState? target = !string.IsNullOrWhiteSpace(actor.TelegraphedTargetId)
+                ? session.GetCombatant(actor.TelegraphedTargetId)
+                : null;
+            if (target == null || !target.IsAlive)
+            {
+                target = FindNearestEnemy(actor.Position, enemies);
+            }
+
+            actor.ClearTelegraph();
+            if (target == null || !target.IsAlive)
+            {
+                return new CombatActionResult(true, $"{actor.Name} releases {skillName}, but finds no target.");
+            }
+
+            bool isRangedSkill = string.Equals(skillName, "Venom Volley", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(skillName, "Dark Ritual", StringComparison.OrdinalIgnoreCase);
+
+            if (!isRangedSkill && actor.Position.ChebyshevDistance(target.Position) > 1)
+            {
+                IReadOnlyList<ReachableTileInfo> reachable = session.GetReachableTilesInternal(actor.Id, ignoreMoveRemaining: false);
+                ReachableTileInfo? stepTo = null;
+                int bestDist = actor.Position.ChebyshevDistance(target.Position);
+                for (int i = 0; i < reachable.Count; i++)
+                {
+                    int d = reachable[i].Coord.ChebyshevDistance(target.Position);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        stepTo = reachable[i];
+                    }
+                }
+
+                if (stepTo != null)
+                {
+                    session.TryMoveTo(stepTo.Coord);
+                    if (session.Outcome != CombatOutcome.InProgress || !actor.IsConscious)
+                    {
+                        return new CombatActionResult(true, $"{actor.Name} was stopped before unleashing {skillName}.");
+                    }
+                }
+            }
+
+            if (!isRangedSkill && actor.Position.ChebyshevDistance(target.Position) > 1)
+            {
+                string missMsg = $"{actor.Name} unleashes {skillName}, but {target.Name} is out of reach!";
+                session.AppendLog(actor.Id, actor.Name, "TelegraphStrike", missMsg, new[] { target.Id });
+                return new CombatActionResult(true, missMsg);
+            }
+
+            DiceSpec baseDice = DiceSpec.TryParse(
+                isRangedSkill && !string.IsNullOrWhiteSpace(actor.RangedDice) ? actor.RangedDice : actor.WeaponDice,
+                out DiceSpec parsed)
+                ? parsed
+                : DiceSpec.Parse("1d6");
+
+            int rawBase = Math.Max(2, baseDice.Roll(session.Roller) + Math.Max(0, actor.DamageBonus));
+            int chargedDamage = Math.Max(2, (int)Math.Round(rawBase * 1.5, MidpointRounding.AwayFromZero));
+
+            bool wasAlive = target.IsAlive;
+            target.Hp = Math.Max(0, target.Hp - chargedDamage);
+            actor.CombatDamageDealt += chargedDamage;
+            if (wasAlive && !target.IsAlive)
+            {
+                actor.CombatKills++;
+            }
+
+            if (target.IsAlive && string.Equals(skillName, "Venom Volley", StringComparison.OrdinalIgnoreCase))
+            {
+                target.Conditions.Apply(CharConditionId.Poisoned, 2, 2, 25, canRecoverBySave: true, 10);
+            }
+
+            string msg = $"{actor.Name} unleashes charged {skillName} on {target.Name} for {chargedDamage} damage (1.5x)!";
+            session.AppendLog(actor.Id, actor.Name, "TelegraphStrike", msg, new[] { target.Id }, damageDealt: chargedDamage);
+            return new CombatActionResult(true, msg, damageDealt: chargedDamage);
         }
 
         private static List<CombatantState> CollectLivingBySide(TacticalCombatSession session, CombatSide side)

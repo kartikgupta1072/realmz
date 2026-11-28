@@ -248,6 +248,10 @@ namespace RealmzCore.Exploration
         public FormationRank FormationRank { get; set; } = FormationRank.Mid;
         public ConditionTracker Conditions { get; }
         public IReadOnlyList<int> KnownSpellIds => _knownSpellIds;
+        public IReadOnlyList<ClassSkillDefinition> GetUnlockedClassSkills() =>
+            ClassSkillCatalog.GetUnlockedSkillsForHero(Id, Level, Archetype);
+        public IReadOnlyList<string> GetUnlockedClassSkillIds() =>
+            ClassSkillCatalog.GetUnlockedSkillIdsForHero(Id, Level, Archetype);
         public IReadOnlyDictionary<EquipmentSlot, InventoryItem> Equipped => _equipped;
         public bool IsAlive => Hp > 0;
 

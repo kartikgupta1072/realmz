@@ -43,6 +43,14 @@ namespace Realmz.Audio
         private const int DoorSlamId = 690;
         private const int TakeItemId = 6002;
 
+        private const string UiHoverTickPath = "ui/ui_hover_tick";
+        private const string UiSlateClickPath = "ui/ui_slate_click";
+        private const string UiGoldChimePath = "ui/ui_gold_chime";
+        private const string UiErrorThudPath = "ui/ui_error_thud";
+        private const string UiEquipClinkPath = "ui/ui_equip_clink";
+        private const string SfxShieldBreakPath = "ui/sfx_shield_break";
+        private const string SfxWeaknessHitPath = "ui/sfx_weakness_hit";
+
         private readonly Dictionary<int, string> _sfxPathsById = new Dictionary<int, string>();
         private readonly Dictionary<string, string> _musicPathsByKey =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -64,6 +72,7 @@ namespace Realmz.Audio
         private bool _manifestAttempted;
         private bool _hasLoadedManifest;
         private bool _sourcesInitialized;
+        private bool _uiClipsPreloaded;
         private int _activeMusicChannel;
         private float _musicFadeRate = 1f;
         private float _musicVolume = 0.55f;
@@ -199,6 +208,27 @@ namespace Realmz.Audio
             if (!_sourcesInitialized)
             {
                 EnsureAudioSources();
+            }
+
+            if (!_uiClipsPreloaded)
+            {
+                PreloadUiAndTacticalClips();
+            }
+        }
+
+        private void PreloadUiAndTacticalClips()
+        {
+            _uiClipsPreloaded = true;
+            LoadClipCached(UiHoverTickPath);
+            LoadClipCached(UiSlateClickPath);
+            LoadClipCached(UiGoldChimePath);
+            LoadClipCached(UiErrorThudPath);
+            LoadClipCached(UiEquipClinkPath);
+            LoadClipCached(SfxShieldBreakPath);
+            LoadClipCached(SfxWeaknessHitPath);
+            if (_musicPathsByKey.TryGetValue("battle", out string battlePath) && !string.IsNullOrEmpty(battlePath))
+            {
+                LoadClipCached(battlePath);
             }
         }
 
@@ -444,14 +474,89 @@ namespace Realmz.Audio
         public void PlayUiClick()
         {
             EnsureInitialized();
-            int id = _sfxPathsById.ContainsKey(DefaultUiClickId) ? DefaultUiClickId : FallbackUiClickId;
             AudioMixerGroup uiGroup = _uiMixerGroup != null ? _uiMixerGroup : _sfxMixerGroup;
+            if (LoadClipCached(UiSlateClickPath) != null)
+            {
+                PlaySfxResourceInternal(UiSlateClickPath, volume: 0.65f, pitchJitter: 0.03f, mixerGroupOverride: uiGroup, delaySeconds: 0f);
+                return;
+            }
+
+            int id = _sfxPathsById.ContainsKey(DefaultUiClickId) ? DefaultUiClickId : FallbackUiClickId;
             PlaySfxInternal(id, volume: 0.65f, pitchJitter: 0.03f, mixerGroupOverride: uiGroup, delaySeconds: 0f);
+        }
+
+        public void PlayUiHover()
+        {
+            EnsureInitialized();
+            if (LoadClipCached(UiHoverTickPath) == null)
+            {
+                return;
+            }
+
+            AudioMixerGroup uiGroup = _uiMixerGroup != null ? _uiMixerGroup : _sfxMixerGroup;
+            PlaySfxResourceInternal(UiHoverTickPath, volume: 0.35f, pitchJitter: 0.02f, mixerGroupOverride: uiGroup, delaySeconds: 0f);
+        }
+
+        public void PlayEquipClink()
+        {
+            EnsureInitialized();
+            AudioMixerGroup uiGroup = _uiMixerGroup != null ? _uiMixerGroup : _sfxMixerGroup;
+            if (LoadClipCached(UiEquipClinkPath) != null)
+            {
+                PlaySfxResourceInternal(UiEquipClinkPath, volume: 0.75f, pitchJitter: 0.04f, mixerGroupOverride: uiGroup, delaySeconds: 0f);
+                return;
+            }
+
+            PlayUiClick();
+        }
+
+        public void PlayErrorThud()
+        {
+            EnsureInitialized();
+            AudioMixerGroup uiGroup = _uiMixerGroup != null ? _uiMixerGroup : _sfxMixerGroup;
+            if (LoadClipCached(UiErrorThudPath) != null)
+            {
+                PlaySfxResourceInternal(UiErrorThudPath, volume: 0.70f, pitchJitter: 0.03f, mixerGroupOverride: uiGroup, delaySeconds: 0f);
+                return;
+            }
+
+            PlayUiClick();
+        }
+
+        public void PlayShieldBreak()
+        {
+            EnsureInitialized();
+            if (LoadClipCached(SfxShieldBreakPath) != null)
+            {
+                PlaySfxResourceInternal(SfxShieldBreakPath, volume: 0.95f, pitchJitter: 0.04f, mixerGroupOverride: _sfxMixerGroup, delaySeconds: 0f);
+                return;
+            }
+
+            PlaySfx(MeleeCritId, volume: 0.95f, pitchJitter: 0.05f);
+        }
+
+        public void PlayWeaknessHit()
+        {
+            EnsureInitialized();
+            if (LoadClipCached(SfxWeaknessHitPath) != null)
+            {
+                PlaySfxResourceInternal(SfxWeaknessHitPath, volume: 0.85f, pitchJitter: 0.05f, mixerGroupOverride: _sfxMixerGroup, delaySeconds: 0f);
+                return;
+            }
+
+            PlaySfx(MeleeHitId, volume: 0.85f, pitchJitter: 0.06f);
         }
 
         public void PlayCoin()
         {
             EnsureInitialized();
+            if (LoadClipCached(UiGoldChimePath) != null)
+            {
+                AudioMixerGroup uiGroup = _uiMixerGroup != null ? _uiMixerGroup : _sfxMixerGroup;
+                PlaySfxResourceInternal(UiGoldChimePath, volume: 0.80f, pitchJitter: 0.04f, mixerGroupOverride: uiGroup, delaySeconds: 0f);
+                return;
+            }
+
             int id = _sfxPathsById.ContainsKey(DefaultCoinId) ? DefaultCoinId : FallbackCoinId;
             PlaySfx(id, volume: 0.80f, pitchJitter: 0.05f);
         }

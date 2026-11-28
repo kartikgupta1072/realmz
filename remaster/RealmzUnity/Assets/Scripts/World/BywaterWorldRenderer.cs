@@ -120,6 +120,28 @@ namespace Realmz.World
             public int GridY;
         }
 
+        private sealed class EventMarkerEntry
+        {
+            public GameObject Root;
+            public MeshRenderer DiamondQuad;
+            public PixelBillboard DiamondBillboard;
+            public Vector3 BaseWorldPosition;
+            public int GridX;
+            public int GridY;
+        }
+
+        private sealed class AmbientVillagerEntry
+        {
+            public BywaterUnitView View;
+            public string UnitId;
+            public readonly List<Vector2Int> Waypoints = new List<Vector2Int>(4);
+            public int TargetWaypointIndex;
+            public int PatrolDirection = 1;
+            public float PauseTimer;
+            public bool IsMoving;
+            public bool IsConfigured;
+        }
+
         private sealed class CampfireEntry
         {
             public GameObject Root;
@@ -153,14 +175,20 @@ namespace Realmz.World
         private Transform _torchLightContainer;
         private Transform _portalContainer;
         private Transform _arenaContainer;
+        private Transform _combatArenaPropsContainer;
+        private Transform _eventMarkerContainer;
+        private Transform _ambientVillagerContainer;
 
         private readonly List<PropBillboardEntry> _propPool = new List<PropBillboardEntry>(256);
+        private readonly List<PropBillboardEntry> _combatArenaProps = new List<PropBillboardEntry>(64);
         private readonly List<NpcUnitEntry> _npcPool = new List<NpcUnitEntry>(8);
+        private readonly List<AmbientVillagerEntry> _ambientVillagers = new List<AmbientVillagerEntry>(4);
         private readonly Dictionary<Material, Material> _fadedTransparentMaterialCache = new Dictionary<Material, Material>(16);
         private int _activeNpcCount;
         private readonly List<StoneBridgeEntry> _bridgePool = new List<StoneBridgeEntry>(4);
         private readonly List<TorchLightEntry> _torchLightPool = new List<TorchLightEntry>(MaxActiveTorchLights);
         private readonly List<PortalMarkerEntry> _portalPool = new List<PortalMarkerEntry>(16);
+        private readonly List<EventMarkerEntry> _eventMarkerPool = new List<EventMarkerEntry>(16);
         private readonly List<GameObject> _scorchPool = new List<GameObject>(16);
         private readonly Dictionary<Material, FoliageWindBaseline> _foliageWindBaselines = new Dictionary<Material, FoliageWindBaseline>(16);
 
@@ -192,6 +220,8 @@ namespace Realmz.World
         private Texture2D _portalRuneTexture;
         private Material _portalBeaconMaterial;
         private Texture2D _portalBeaconTexture;
+        private Material _eventMarkerMaterial;
+        private Texture2D _eventMarkerTexture;
         private Material _propContactShadowMaterial;
         private Texture2D _propContactShadowTexture;
         private Material _scorchMaterial;
@@ -201,10 +231,13 @@ namespace Realmz.World
         private MaterialPropertyBlock _propFadeBlock;
         private MaterialPropertyBlock _animatedPropBlock;
         private MaterialPropertyBlock _portalBeaconBlock;
+        private MaterialPropertyBlock _eventMarkerBlock;
         private Color _hoverOutlineColor = new Color(1.0f, 0.85f, 0.30f, 1.0f);
         private float _currentWindScale = 1f;
         private int _activePropCount;
+        private int _activeCombatArenaPropCount;
         private int _activePortalCount;
+        private int _activeEventMarkerCount;
         private int _activeScorchCount;
         private int _lastAnimatedPropFrame = -1;
         private float _terrainGridHintStrength;
@@ -296,6 +329,7 @@ namespace Realmz.World
                 RebuildCartographyWorld(map);
                 RebuildCartographyProps(map);
                 RebuildCartographyNpcs(map);
+                RebuildAmbientVillagers(map);
                 RebuildMapPortals(map);
                 CollectMapLightPositions();
                 _atmosphereVfx?.ConfigureFromWorldData(_cartographyData, map.IsDungeon);
@@ -358,11 +392,11 @@ namespace Realmz.World
                 return;
             }
 
-            _partyLantern.transform.position = new Vector3(worldPos.x, worldPos.y + 1.35f, worldPos.z - 0.65f);
+            _partyLantern.transform.position = new Vector3(worldPos.x, worldPos.y + 2.65f, worldPos.z - 1.25f);
             bool enableTorch = (isDungeon || isNightOrDark) && hasLitTorch;
             if (enableTorch)
             {
-                float targetIntensity = isDungeon ? 10.5f : (_combatForegroundClearActive ? 14.0f : 12.0f);
+                float targetIntensity = isDungeon ? 10.5f : (_combatForegroundClearActive ? 11.5f : 11.0f);
                 float targetRange = isDungeon ? 15.5f : (_combatForegroundClearActive ? 18.5f : 16.5f);
                 _partyLantern.enabled = true;
                 _partyLantern.intensity = targetIntensity;
@@ -514,15 +548,27 @@ namespace Realmz.World
 
         public int ActiveNpcCount => _activeNpcCount;
 
-        public int ActivePropCount => _activePropCount;
+        public int ActivePropCount => _activePropCount + _activeCombatArenaPropCount;
 
         public float GetActivePropAlpha(int index)
         {
-            if (index < 0 || index >= _activePropCount || index >= _propPool.Count || _propPool[index] == null)
+            if (index < 0)
             {
                 return 1f;
             }
-            return _propPool[index].CurrentAlpha;
+            if (index < _activePropCount)
+            {
+                return (index < _propPool.Count && _propPool[index] != null) ? _propPool[index].CurrentAlpha : 1f;
+            }
+            int arenaIdx = index - _activePropCount;
+            if (arenaIdx >= 0 &&
+                arenaIdx < _activeCombatArenaPropCount &&
+                arenaIdx < _combatArenaProps.Count &&
+                _combatArenaProps[arenaIdx] != null)
+            {
+                return _combatArenaProps[arenaIdx].CurrentAlpha;
+            }
+            return 1f;
         }
 
         public IReadOnlyList<CartographyNpcPlacement> ActiveNpcs =>
@@ -591,6 +637,9 @@ namespace Realmz.World
                     entry.PromptRoot.SetActive(false);
                 }
             }
+
+            RefreshAmbientVillagerVisibility();
+            RefreshEventMarkerVisibility();
         }
 
         public void UpdateNpcProximityPrompts(GridCoord heroCoord, Vector3 heroWorld, bool hidePrompts = false)
@@ -632,7 +681,7 @@ namespace Realmz.World
 
         public void UpdateTreeOcclusionFade(IReadOnlyList<Vector3> unitWorldPositions, bool fadeCenterBuildingsInCombat = false)
         {
-            if (_activePropCount <= 0)
+            if (_activePropCount <= 0 && _activeCombatArenaPropCount <= 0)
             {
                 return;
             }
@@ -641,12 +690,28 @@ namespace Realmz.World
             float lerpFactor = Application.isPlaying ? Mathf.Clamp01(TreeFadeLerpSpeed * dt) : 1f;
             _propFadeBlock ??= new MaterialPropertyBlock();
 
-            int limit = Mathf.Min(_activePropCount, _propPool.Count);
+            UpdatePropListOcclusionFade(_propPool, _activePropCount, unitWorldPositions, fadeCenterBuildingsInCombat, lerpFactor);
+            UpdatePropListOcclusionFade(_combatArenaProps, _activeCombatArenaPropCount, unitWorldPositions, fadeCenterBuildingsInCombat, lerpFactor);
+        }
+
+        private void UpdatePropListOcclusionFade(
+            List<PropBillboardEntry> pool,
+            int activeCount,
+            IReadOnlyList<Vector3> unitWorldPositions,
+            bool fadeCenterBuildingsInCombat,
+            float lerpFactor)
+        {
+            if (pool == null || activeCount <= 0)
+            {
+                return;
+            }
+
+            int limit = Mathf.Min(activeCount, pool.Count);
             const float maxCheckDistSq = 18.0f;
 
             for (int i = 0; i < limit; i++)
             {
-                PropBillboardEntry entry = _propPool[i];
+                PropBillboardEntry entry = pool[i];
                 if (entry == null || entry.Renderer == null || entry.Root == null || !entry.Root.activeSelf)
                 {
                     continue;
@@ -827,15 +892,8 @@ namespace Realmz.World
             if (frame != _lastAnimatedPropFrame)
             {
                 _lastAnimatedPropFrame = frame;
-                int propLimit = Mathf.Min(_activePropCount, _propPool.Count);
-                for (int i = 0; i < propLimit; i++)
-                {
-                    PropBillboardEntry entry = _propPool[i];
-                    if (entry != null && entry.IsAnimated4Frame && entry.Renderer != null && entry.Root != null && entry.Root.activeSelf)
-                    {
-                        ApplyPropPropertyBlock(entry, frame);
-                    }
-                }
+                Animate4FramePropsInPool(_propPool, _activePropCount, frame);
+                Animate4FramePropsInPool(_combatArenaProps, _activeCombatArenaPropCount, frame);
 
                 if (_campfireEntry != null && _campfireEntry.IsAnimated4Frame &&
                     _campfireEntry.Root != null && _campfireEntry.Root.activeSelf &&
@@ -845,13 +903,41 @@ namespace Realmz.World
                 }
             }
 
+            UpdateAmbientVillagers(Time.deltaTime);
+
+            float t = Time.unscaledTime;
+            if (_activeEventMarkerCount > 0)
+            {
+                _eventMarkerBlock ??= new MaterialPropertyBlock();
+                int evLimit = Mathf.Min(_activeEventMarkerCount, _eventMarkerPool.Count);
+                for (int i = 0; i < evLimit; i++)
+                {
+                    EventMarkerEntry evEntry = _eventMarkerPool[i];
+                    if (evEntry == null || evEntry.Root == null || !evEntry.Root.activeSelf)
+                    {
+                        continue;
+                    }
+
+                    float bob = Mathf.Sin(t * 2.6f + i * 1.1f) * 0.08f;
+                    evEntry.Root.transform.position = evEntry.BaseWorldPosition + new Vector3(0f, 1.15f + bob, 0f);
+                    if (evEntry.DiamondQuad != null)
+                    {
+                        float pulse = 0.72f + 0.25f * Mathf.Sin(t * 3.4f + i * 1.7f);
+                        Color col = new Color(1.0f, 0.86f, 0.34f, pulse);
+                        _eventMarkerBlock.Clear();
+                        _eventMarkerBlock.SetColor(BaseColorId, col);
+                        _eventMarkerBlock.SetColor(ColorId, col);
+                        evEntry.DiamondQuad.SetPropertyBlock(_eventMarkerBlock);
+                    }
+                }
+            }
+
             if (_activePortalCount <= 0)
             {
                 return;
             }
 
             _portalBeaconBlock ??= new MaterialPropertyBlock();
-            float t = Time.unscaledTime;
             int limit = Mathf.Min(_activePortalCount, _portalPool.Count);
             for (int i = 0; i < limit; i++)
             {
@@ -870,45 +956,91 @@ namespace Realmz.World
             }
         }
 
+        private void Animate4FramePropsInPool(List<PropBillboardEntry> pool, int activeCount, int frame)
+        {
+            if (pool == null || activeCount <= 0)
+            {
+                return;
+            }
+
+            int propLimit = Mathf.Min(activeCount, pool.Count);
+            for (int i = 0; i < propLimit; i++)
+            {
+                PropBillboardEntry entry = pool[i];
+                if (entry != null && entry.IsAnimated4Frame && entry.Renderer != null && entry.Root != null && entry.Root.activeSelf)
+                {
+                    ApplyPropPropertyBlock(entry, frame);
+                }
+            }
+        }
+
         public void SetHoveredInteractable(Vector3? worldPos, Color outlineColor)
         {
             _hoverOutlineColor = outlineColor;
-            int limit = Mathf.Min(_activePropCount, _propPool.Count);
 
-            int bestIdx = -1;
+            PropBillboardEntry bestEntry = null;
             if (worldPos.HasValue)
             {
                 Vector3 target = worldPos.Value;
                 float bestDistSq = float.MaxValue;
-                for (int i = 0; i < limit; i++)
-                {
-                    PropBillboardEntry entry = _propPool[i];
-                    if (entry == null || entry.IsFloorDecal || entry.Root == null || !entry.Root.activeSelf)
-                    {
-                        continue;
-                    }
-
-                    float maxHoverDist = Mathf.Max(0.85f, entry.SizeMeters.x * 0.45f);
-                    float dx = entry.WorldPosition.x - target.x;
-                    float dz = entry.WorldPosition.z - target.z;
-                    float distSq = dx * dx + dz * dz;
-                    if (distSq <= maxHoverDist * maxHoverDist && distSq < bestDistSq)
-                    {
-                        bestDistSq = distSq;
-                        bestIdx = i;
-                    }
-                }
+                FindClosestHoveredProp(_propPool, _activePropCount, target, ref bestDistSq, ref bestEntry);
+                FindClosestHoveredProp(_combatArenaProps, _activeCombatArenaPropCount, target, ref bestDistSq, ref bestEntry);
             }
 
+            ApplyHoveredPropInPool(_propPool, _activePropCount, bestEntry);
+            ApplyHoveredPropInPool(_combatArenaProps, _activeCombatArenaPropCount, bestEntry);
+        }
+
+        private static void FindClosestHoveredProp(
+            List<PropBillboardEntry> pool,
+            int activeCount,
+            Vector3 target,
+            ref float bestDistSq,
+            ref PropBillboardEntry bestEntry)
+        {
+            if (pool == null || activeCount <= 0)
+            {
+                return;
+            }
+
+            int limit = Mathf.Min(activeCount, pool.Count);
             for (int i = 0; i < limit; i++)
             {
-                PropBillboardEntry entry = _propPool[i];
+                PropBillboardEntry entry = pool[i];
+                if (entry == null || entry.IsFloorDecal || entry.Root == null || !entry.Root.activeSelf)
+                {
+                    continue;
+                }
+
+                float maxHoverDist = Mathf.Max(0.85f, entry.SizeMeters.x * 0.45f);
+                float dx = entry.WorldPosition.x - target.x;
+                float dz = entry.WorldPosition.z - target.z;
+                float distSq = dx * dx + dz * dz;
+                if (distSq <= maxHoverDist * maxHoverDist && distSq < bestDistSq)
+                {
+                    bestDistSq = distSq;
+                    bestEntry = entry;
+                }
+            }
+        }
+
+        private void ApplyHoveredPropInPool(List<PropBillboardEntry> pool, int activeCount, PropBillboardEntry bestEntry)
+        {
+            if (pool == null || activeCount <= 0)
+            {
+                return;
+            }
+
+            int limit = Mathf.Min(activeCount, pool.Count);
+            for (int i = 0; i < limit; i++)
+            {
+                PropBillboardEntry entry = pool[i];
                 if (entry == null || entry.IsFloorDecal)
                 {
                     continue;
                 }
 
-                bool shouldHover = i == bestIdx;
+                bool shouldHover = ReferenceEquals(entry, bestEntry);
                 if (entry.IsHovered != shouldHover || shouldHover)
                 {
                     entry.IsHovered = shouldHover;
@@ -920,11 +1052,32 @@ namespace Realmz.World
         public void MarkArenaObstacleDestroyed(GridCoord worldCoord, bool leaveScorch)
         {
             _cartographyData?.UnblockPropTile(worldCoord.X, worldCoord.Y);
+            MarkArenaObstacleDestroyedInPool(_combatArenaProps, _activeCombatArenaPropCount, worldCoord);
+            MarkArenaObstacleDestroyedInPool(_propPool, _activePropCount, worldCoord);
 
-            int limit = Mathf.Min(_activePropCount, _propPool.Count);
+            if (leaveScorch)
+            {
+                EnsureSharedMeshes();
+                EnsureContainers();
+                float elev = GetTileElevation(worldCoord.X, worldCoord.Y);
+                GameObject scorchGo = GetScorchEntry(_activeScorchCount++);
+                scorchGo.transform.position = CartographyWorldData.GridToWorld(worldCoord, elev + 0.018f);
+                scorchGo.transform.localScale = new Vector3(1.15f, 1f, 1.15f);
+                scorchGo.SetActive(true);
+            }
+        }
+
+        private static void MarkArenaObstacleDestroyedInPool(List<PropBillboardEntry> pool, int activeCount, GridCoord worldCoord)
+        {
+            if (pool == null || activeCount <= 0)
+            {
+                return;
+            }
+
+            int limit = Mathf.Min(activeCount, pool.Count);
             for (int i = 0; i < limit; i++)
             {
-                PropBillboardEntry entry = _propPool[i];
+                PropBillboardEntry entry = pool[i];
                 if (entry == null || !entry.IsArenaObstacle)
                 {
                     continue;
@@ -940,17 +1093,6 @@ namespace Realmz.World
                         entry.Root.SetActive(false);
                     }
                 }
-            }
-
-            if (leaveScorch)
-            {
-                EnsureSharedMeshes();
-                EnsureContainers();
-                float elev = GetTileElevation(worldCoord.X, worldCoord.Y);
-                GameObject scorchGo = GetScorchEntry(_activeScorchCount++);
-                scorchGo.transform.position = CartographyWorldData.GridToWorld(worldCoord, elev + 0.018f);
-                scorchGo.transform.localScale = new Vector3(1.15f, 1f, 1.15f);
-                scorchGo.SetActive(true);
             }
         }
 
@@ -986,28 +1128,28 @@ namespace Realmz.World
             // North edge (West -> East)
             for (int x = originX; x <= maxX; x++)
             {
-                float elev = SampleCornerElevation(x, originY);
+                float elev = Mathf.Max(SampleCornerElevation(x, originY), CartographyWorldData.TileMapWaterSurfaceElevation);
                 _arenaPointScratch.Add(new Vector3(x, elev + 0.045f, -originY));
             }
 
             // East edge (North -> South)
             for (int y = originY + 1; y <= maxY; y++)
             {
-                float elev = SampleCornerElevation(maxX, y);
+                float elev = Mathf.Max(SampleCornerElevation(maxX, y), CartographyWorldData.TileMapWaterSurfaceElevation);
                 _arenaPointScratch.Add(new Vector3(maxX, elev + 0.045f, -y));
             }
 
             // South edge (East -> West)
             for (int x = maxX - 1; x >= originX; x--)
             {
-                float elev = SampleCornerElevation(x, maxY);
+                float elev = Mathf.Max(SampleCornerElevation(x, maxY), CartographyWorldData.TileMapWaterSurfaceElevation);
                 _arenaPointScratch.Add(new Vector3(x, elev + 0.045f, -maxY));
             }
 
             // West edge (South -> North)
             for (int y = maxY - 1; y > originY; y--)
             {
-                float elev = SampleCornerElevation(originX, y);
+                float elev = Mathf.Max(SampleCornerElevation(originX, y), CartographyWorldData.TileMapWaterSurfaceElevation);
                 _arenaPointScratch.Add(new Vector3(originX, elev + 0.045f, -y));
             }
 
@@ -1033,6 +1175,8 @@ namespace Realmz.World
             _combatClearMinY = originY;
             _combatClearMaxY = originY + height - 1 + 5;
             ApplyCombatForegroundClearIfActive();
+            RefreshEventMarkerVisibility();
+            RefreshAmbientVillagerVisibility();
         }
 
         public void RestoreCombatForegroundProps()
@@ -1040,6 +1184,8 @@ namespace Realmz.World
             _combatForegroundClearActive = false;
             _hiddenCombatForegroundPropCount = 0;
             ClearScorchMarks();
+            ClearCombatArenaProps();
+            _elevationBuilder?.ClearCombatArenaPatch();
 
             int limit = Mathf.Min(_activePropCount, _propPool.Count);
             for (int i = 0; i < limit; i++)
@@ -1054,6 +1200,9 @@ namespace Realmz.World
                     }
                 }
             }
+
+            RefreshEventMarkerVisibility();
+            RefreshAmbientVillagerVisibility();
         }
 
         private bool IsInsideCombatForegroundClearBuffer(PropBillboardEntry entry)
@@ -1137,6 +1286,7 @@ namespace Realmz.World
             EnsureCartographyComponents();
             EnsurePartyLantern();
 
+            bool sameMapAlreadyRendered = _hasRendered && _currentMap == map;
             _currentMap = map;
             if (_cartographyData == null)
             {
@@ -1157,15 +1307,15 @@ namespace Realmz.World
             Material waterMat = ResolveRuntimeWaterMaterial(isDungeon);
             _elevationBuilder.terrainMaterial = terrainMat;
             _elevationBuilder.waterMaterial = waterMat;
-            _elevationBuilder.Rebuild(_cartographyData);
+            _elevationBuilder.ApplyCombatArenaPatch(_cartographyData, originX, originX + grid.Width - 1, originY, originY + grid.Height - 1);
 
-            _topDownLightmap.ConfigureFromWorldData(_cartographyData);
+            _topDownLightmap.UpdateWorldStaticRegion(_cartographyData, originX, originX + grid.Width - 1, originY, originY + grid.Height - 1);
             _topDownLightmap.UpdateLightmap(Application.isPlaying ? Time.time : 0f);
 
             _foliageScatter.foliageMaterial = _catalog != null ? _catalog.cartographyFoliageMaterial : null;
             _foliageScatter.marshFoliageMaterial = _catalog != null ? _catalog.cartographyMarshFoliageMaterial : null;
             _foliageScatter.targetCamera = cam;
-            _foliageScatter.RebuildScatter(_cartographyData);
+            _foliageScatter.UpdateScatterForRegion(_cartographyData, originX - 2, originX + grid.Width + 1, originY - 2, originY + grid.Height + 1);
             _foliageScatter.gameObject.SetActive(!isDungeon);
 
             if (_dungeonFoliageScatter != null && isDungeon)
@@ -1176,9 +1326,15 @@ namespace Realmz.World
                 _dungeonFoliageScatter.gameObject.SetActive(dungeonFoliageMat != null);
             }
 
-            RebuildCartographyProps(map);
-            CollectMapLightPositions();
-            _atmosphereVfx?.ConfigureFromWorldData(_cartographyData, isDungeon);
+            ApplyCombatForegroundClearIfActive();
+            ApplyCombatArenaPropUpdates(map, originX, originY, grid.Width, grid.Height);
+            RefreshEventMarkerVisibility();
+            RefreshAmbientVillagerVisibility();
+            if (!sameMapAlreadyRendered)
+            {
+                CollectMapLightPositions();
+                _atmosphereVfx?.ConfigureFromWorldData(_cartographyData, isDungeon);
+            }
 
             GridCoord mid = new GridCoord(originX + grid.Width / 2, originY + grid.Height / 2);
             _focusCenter = mid;
@@ -1277,6 +1433,7 @@ namespace Realmz.World
         private void RebuildCartographyProps(TileMapData map)
         {
             ClearScorchMarks();
+            ClearCombatArenaProps();
             int propIdx = 0;
             int bridgeIdx = 0;
 
@@ -1284,19 +1441,7 @@ namespace Realmz.World
             {
                 IReadOnlyList<CartographyPropPlacement> props = _cartographyData.Props;
                 Camera cam = ResolveActiveCamera();
-                Quaternion initialYaw = Quaternion.identity;
-                if (cam != null)
-                {
-                    Vector3 fwd = cam.transform.forward;
-                    fwd.y = 0f;
-                    if (fwd.sqrMagnitude > 0.0001f)
-                    {
-                        fwd.Normalize();
-                        initialYaw = Quaternion.LookRotation(fwd, Vector3.up);
-                        _lastPropBillboardFwdXZ = fwd;
-                        _hasLastPropBillboardFwd = true;
-                    }
-                }
+                Quaternion initialYaw = ResolveInitialPropBillboardYaw();
 
                 for (int i = 0; i < props.Count; i++)
                 {
@@ -1320,108 +1465,10 @@ namespace Realmz.World
                     }
 
                     CartographyWorldData.WorldToGrid(prop.WorldPosition, out int gx, out int gy);
-                    float flipX = (!CartographyWorldData.IsNeverFlipXKind(prop.Kind) &&
-                                   (CartographyWorldData.DeterministicHash(gx, gy, (int)prop.Kind * 31) & 1) == 1)
-                        ? 1f
-                        : 0f;
-
-                    ComputePropTintAndScale(prop.Kind, gx, gy, out Color baseTint, out float scaleMulX, out float scaleMulY);
-
                     PropBillboardEntry entry = GetPropEntry(propIdx++);
-                    float sizeX = Mathf.Max(0.25f, prop.SizeMeters.x) * scaleMulX;
-                    float sizeY = Mathf.Max(0.25f, prop.SizeMeters.y) * scaleMulY;
-                    bool isFloorDecal = IsFloorDecalPropKind(prop.Kind);
-                    bool isAnimated4f = IsAnimated4FramePropKind(prop.Kind);
+                    ConfigurePropEntry(entry, prop, gx, gy, cam, initialYaw, isStage2GroundDecal);
 
-                    entry.Kind = prop.Kind;
-                    entry.IsFloorDecal = isFloorDecal;
-                    entry.IsArenaObstacle = prop.IsArenaObstacle;
-                    entry.IsDestroyedObstacle = false;
-                    entry.IsAnimated4Frame = isAnimated4f;
-                    entry.SizeMeters = new Vector2(sizeX, sizeY);
-                    entry.BaseTint = baseTint;
-                    entry.BaseScale = new Vector2(scaleMulX, scaleMulY);
-                    entry.FlipX = flipX;
-                    entry.IsHovered = false;
-                    entry.CurrentAlpha = 1f;
-                    entry.LastAppliedAlpha = 1f;
-                    entry.WasTransparentFaded = false;
-                    entry.HasInitialPropertyBlock = false;
-                    entry.LastAnimFrame = -1;
-                    entry.OriginalMaterial = ResolvePropMaterial(prop.Kind);
-                    entry.Renderer.sharedMaterial = entry.OriginalMaterial;
-                    entry.Billboard.targetCamera = cam;
-
-                    if (isFloorDecal)
-                    {
-                        float yOffset = isStage2GroundDecal ? 0.015f : 0.04f;
-                        Vector3 decalPos = new Vector3(prop.WorldPosition.x, prop.WorldPosition.y + yOffset, prop.WorldPosition.z);
-                        entry.WorldPosition = decalPos;
-                        entry.Filter.sharedMesh = _groundQuadMesh;
-                        entry.Billboard.enabled = false;
-                        entry.Renderer.shadowCastingMode = ShadowCastingMode.Off;
-                        entry.Root.transform.position = decalPos;
-                        if (isStage2GroundDecal)
-                        {
-                            int rotStep = CartographyWorldData.DeterministicHash(gx, gy, (int)prop.Kind * 53 + 7) & 3;
-                            entry.Root.transform.rotation = Quaternion.Euler(0f, rotStep * 90f, 0f);
-                        }
-                        else
-                        {
-                            entry.Root.transform.rotation = Quaternion.identity;
-                        }
-                        entry.Root.transform.localScale = new Vector3(sizeX, 1f, sizeY);
-                        if (entry.ContactShadowRenderer != null)
-                        {
-                            entry.ContactShadowRenderer.gameObject.SetActive(false);
-                        }
-                    }
-                    else
-                    {
-                        entry.WorldPosition = prop.WorldPosition;
-                        entry.Filter.sharedMesh = _propBillboardQuadMesh;
-                        // Prop yaw is synced centrally by BywaterWorldRenderer only when camera yaw changes.
-                        entry.Billboard.enabled = false;
-                        entry.Renderer.shadowCastingMode = ShouldPropCastShadow(prop.Kind)
-                            ? ShadowCastingMode.On
-                            : ShadowCastingMode.Off;
-                        entry.Root.transform.position = prop.WorldPosition;
-                        entry.Root.transform.rotation = initialYaw;
-                        entry.Root.transform.localScale = new Vector3(sizeX, sizeY, 1f);
-
-                        if (entry.ContactShadowRenderer != null)
-                        {
-                            bool showShadow = ShouldPropShowContactShadow(prop.Kind);
-                            if (showShadow)
-                            {
-                                Transform shadowTf = entry.ContactShadowRenderer.transform;
-                                bool isBuilding = IsBuildingPropKind(prop.Kind);
-                                float widthMul = isBuilding ? 1.06f : 0.85f;
-                                float shadowDepth = isBuilding
-                                    ? Mathf.Clamp(sizeX * 0.58f, 0.95f, 3.10f)
-                                    : Mathf.Clamp(sizeX * 0.44f, 0.42f, 2.20f);
-                                float shadowLocalY = (isBuilding ? 0.014f : 0.010f) / Mathf.Max(0.25f, sizeY);
-
-                                Vector3 baseLocalPos = new Vector3(0f, shadowLocalY, 0f);
-                                Vector3 baseLocalScale = new Vector3(widthMul, 1f, shadowDepth);
-                                shadowTf.localPosition = baseLocalPos;
-                                shadowTf.localRotation = Quaternion.identity;
-                                shadowTf.localScale = baseLocalScale;
-
-                                entry.BaseShadowLocalPos = baseLocalPos;
-                                entry.BaseShadowLocalScale = baseLocalScale;
-                                entry.BaseWorldSizeMeters = new Vector2(sizeX, sizeY);
-                                entry.ContactShadowRenderer.sharedMaterial = GetOrCreatePropContactShadowMaterial();
-                            }
-                            entry.ContactShadowRenderer.gameObject.SetActive(showShadow);
-                        }
-                    }
-
-                    int initialFrame = isAnimated4f ? (Application.isPlaying ? ((int)(Time.time * 6f) % 4) : 0) : -1;
-                    ApplyPropPropertyBlock(entry, initialFrame);
-                    entry.Root.SetActive(true);
-
-                    TrySpawnGroundSkirtDecal(prop, gx, gy, cam, ref propIdx);
+                    TrySpawnGroundSkirtDecal(prop, gx, gy, cam, useArenaPool: false, ref propIdx);
                 }
             }
 
@@ -1439,6 +1486,207 @@ namespace Realmz.World
             {
                 _bridgePool[i].Root.SetActive(false);
             }
+        }
+
+        public void ApplyCombatArenaPropUpdates(TileMapData map, int originX, int originY, int width, int height)
+        {
+            ClearCombatArenaProps();
+            if (map == null || _cartographyData == null || _cartographyData.Props == null || width <= 0 || height <= 0)
+            {
+                return;
+            }
+
+            int maxX = originX + width - 1;
+            int maxY = originY + height - 1;
+            IReadOnlyList<CartographyPropPlacement> props = _cartographyData.Props;
+            Camera cam = ResolveActiveCamera();
+            Quaternion initialYaw = ResolveInitialPropBillboardYaw();
+
+            int arenaPropIdx = 0;
+            for (int i = 0; i < props.Count; i++)
+            {
+                CartographyPropPlacement prop = props[i];
+                if (prop.Kind == CartographyPropKind.None || prop.Kind == CartographyPropKind.StoneBridge)
+                {
+                    continue;
+                }
+
+                CartographyWorldData.WorldToGrid(prop.WorldPosition, out int gx, out int gy);
+                if (gx < originX || gx > maxX || gy < originY || gy > maxY)
+                {
+                    continue;
+                }
+
+                bool isStage2GroundDecal = CartographyWorldData.IsStage2GroundDecalKind(prop.Kind);
+                if (isStage2GroundDecal && (_catalog == null || _catalog.GetCartographyPropMaterial(prop.Kind) == null))
+                {
+                    continue;
+                }
+
+                PropBillboardEntry entry = GetCombatArenaPropEntry(arenaPropIdx++);
+                ConfigurePropEntry(entry, prop, gx, gy, cam, initialYaw, isStage2GroundDecal);
+                TrySpawnGroundSkirtDecal(prop, gx, gy, cam, useArenaPool: true, ref arenaPropIdx);
+            }
+
+            _activeCombatArenaPropCount = arenaPropIdx;
+            for (int i = arenaPropIdx; i < _combatArenaProps.Count; i++)
+            {
+                if (_combatArenaProps[i]?.Root != null)
+                {
+                    _combatArenaProps[i].Root.SetActive(false);
+                }
+            }
+
+            ApplyFoliageWindScale(_currentWindScale);
+        }
+
+        private void ClearCombatArenaProps()
+        {
+            _activeCombatArenaPropCount = 0;
+            for (int i = 0; i < _combatArenaProps.Count; i++)
+            {
+                PropBillboardEntry entry = _combatArenaProps[i];
+                if (entry == null)
+                {
+                    continue;
+                }
+
+                entry.IsDestroyedObstacle = false;
+                entry.IsHovered = false;
+                if (entry.Root != null && entry.Root.activeSelf)
+                {
+                    entry.Root.SetActive(false);
+                }
+            }
+        }
+
+        private Quaternion ResolveInitialPropBillboardYaw()
+        {
+            Camera cam = ResolveActiveCamera();
+            if (cam != null)
+            {
+                Vector3 fwd = cam.transform.forward;
+                fwd.y = 0f;
+                if (fwd.sqrMagnitude > 0.0001f)
+                {
+                    fwd.Normalize();
+                    _lastPropBillboardFwdXZ = fwd;
+                    _hasLastPropBillboardFwd = true;
+                    return Quaternion.LookRotation(fwd, Vector3.up);
+                }
+            }
+
+            return Quaternion.identity;
+        }
+
+        private void ConfigurePropEntry(
+            PropBillboardEntry entry,
+            in CartographyPropPlacement prop,
+            int gx,
+            int gy,
+            Camera cam,
+            Quaternion initialYaw,
+            bool isStage2GroundDecal)
+        {
+            float flipX = (!CartographyWorldData.IsNeverFlipXKind(prop.Kind) &&
+                           (CartographyWorldData.DeterministicHash(gx, gy, (int)prop.Kind * 31) & 1) == 1)
+                ? 1f
+                : 0f;
+
+            ComputePropTintAndScale(prop.Kind, gx, gy, out Color baseTint, out float scaleMulX, out float scaleMulY);
+
+            float sizeX = Mathf.Max(0.25f, prop.SizeMeters.x) * scaleMulX;
+            float sizeY = Mathf.Max(0.25f, prop.SizeMeters.y) * scaleMulY;
+            bool isFloorDecal = IsFloorDecalPropKind(prop.Kind);
+            bool isAnimated4f = IsAnimated4FramePropKind(prop.Kind);
+
+            entry.Kind = prop.Kind;
+            entry.IsFloorDecal = isFloorDecal;
+            entry.IsArenaObstacle = prop.IsArenaObstacle;
+            entry.IsDestroyedObstacle = false;
+            entry.IsAnimated4Frame = isAnimated4f;
+            entry.SizeMeters = new Vector2(sizeX, sizeY);
+            entry.BaseTint = baseTint;
+            entry.BaseScale = new Vector2(scaleMulX, scaleMulY);
+            entry.FlipX = flipX;
+            entry.IsHovered = false;
+            entry.CurrentAlpha = 1f;
+            entry.LastAppliedAlpha = 1f;
+            entry.WasTransparentFaded = false;
+            entry.HasInitialPropertyBlock = false;
+            entry.LastAnimFrame = -1;
+            entry.OriginalMaterial = ResolvePropMaterial(prop.Kind);
+            entry.Renderer.sharedMaterial = entry.OriginalMaterial;
+            entry.Billboard.targetCamera = cam;
+
+            if (isFloorDecal)
+            {
+                float yOffset = isStage2GroundDecal ? 0.015f : 0.04f;
+                Vector3 decalPos = new Vector3(prop.WorldPosition.x, prop.WorldPosition.y + yOffset, prop.WorldPosition.z);
+                entry.WorldPosition = decalPos;
+                entry.Filter.sharedMesh = _groundQuadMesh;
+                entry.Billboard.enabled = false;
+                entry.Renderer.shadowCastingMode = ShadowCastingMode.Off;
+                entry.Root.transform.position = decalPos;
+                if (isStage2GroundDecal)
+                {
+                    int rotStep = CartographyWorldData.DeterministicHash(gx, gy, (int)prop.Kind * 53 + 7) & 3;
+                    entry.Root.transform.rotation = Quaternion.Euler(0f, rotStep * 90f, 0f);
+                }
+                else
+                {
+                    entry.Root.transform.rotation = Quaternion.identity;
+                }
+                entry.Root.transform.localScale = new Vector3(sizeX, 1f, sizeY);
+                if (entry.ContactShadowRenderer != null)
+                {
+                    entry.ContactShadowRenderer.gameObject.SetActive(false);
+                }
+            }
+            else
+            {
+                entry.WorldPosition = prop.WorldPosition;
+                entry.Filter.sharedMesh = _propBillboardQuadMesh;
+                // Prop yaw is synced centrally by BywaterWorldRenderer only when camera yaw changes.
+                entry.Billboard.enabled = false;
+                entry.Renderer.shadowCastingMode = ShouldPropCastShadow(prop.Kind)
+                    ? ShadowCastingMode.On
+                    : ShadowCastingMode.Off;
+                entry.Root.transform.position = prop.WorldPosition;
+                entry.Root.transform.rotation = initialYaw;
+                entry.Root.transform.localScale = new Vector3(sizeX, sizeY, 1f);
+
+                if (entry.ContactShadowRenderer != null)
+                {
+                    bool showShadow = ShouldPropShowContactShadow(prop.Kind);
+                    if (showShadow)
+                    {
+                        Transform shadowTf = entry.ContactShadowRenderer.transform;
+                        bool isBuilding = IsBuildingPropKind(prop.Kind);
+                        float widthMul = isBuilding ? 1.06f : 0.85f;
+                        float shadowDepth = isBuilding
+                            ? Mathf.Clamp(sizeX * 0.58f, 0.95f, 3.10f)
+                            : Mathf.Clamp(sizeX * 0.44f, 0.42f, 2.20f);
+                        float shadowLocalY = (isBuilding ? 0.014f : 0.010f) / Mathf.Max(0.25f, sizeY);
+
+                        Vector3 baseLocalPos = new Vector3(0f, shadowLocalY, 0f);
+                        Vector3 baseLocalScale = new Vector3(widthMul, 1f, shadowDepth);
+                        shadowTf.localPosition = baseLocalPos;
+                        shadowTf.localRotation = Quaternion.identity;
+                        shadowTf.localScale = baseLocalScale;
+
+                        entry.BaseShadowLocalPos = baseLocalPos;
+                        entry.BaseShadowLocalScale = baseLocalScale;
+                        entry.BaseWorldSizeMeters = new Vector2(sizeX, sizeY);
+                        entry.ContactShadowRenderer.sharedMaterial = GetOrCreatePropContactShadowMaterial();
+                    }
+                    entry.ContactShadowRenderer.gameObject.SetActive(showShadow);
+                }
+            }
+
+            int initialFrame = isAnimated4f ? (Application.isPlaying ? ((int)(Time.time * 6f) % 4) : 0) : -1;
+            ApplyPropPropertyBlock(entry, initialFrame);
+            entry.Root.SetActive(true);
         }
 
         private void RebuildCartographyNpcs(TileMapData map)
@@ -1681,6 +1929,370 @@ namespace Realmz.World
             }
 
             RefreshPortalFogVisibility();
+            RefreshEventMarkerVisibility();
+            RefreshAmbientVillagerVisibility();
+        }
+
+        public void SetScenarioEventMarkers(IReadOnlyList<ScenarioEventNode> events)
+        {
+            EnsureSharedMeshes();
+            EnsureContainers();
+
+            int count = 0;
+            if (events != null && events.Count > 0)
+            {
+                Material markerMat = GetOrCreateEventMarkerMaterial();
+                Camera cam = ResolveActiveCamera();
+                _eventMarkerBlock ??= new MaterialPropertyBlock();
+
+                for (int i = 0; i < events.Count; i++)
+                {
+                    ScenarioEventNode ev = events[i];
+                    if (ev == null)
+                    {
+                        continue;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(ev.MapId) &&
+                        _currentMap != null &&
+                        !string.Equals(ev.MapId, _currentMap.MapId, System.StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    float elev = GetTileElevation(ev.Coord.X, ev.Coord.Y);
+                    Vector3 basePos = CartographyWorldData.GridToWorld(ev.Coord, elev);
+                    EventMarkerEntry entry = GetEventMarker(count++);
+                    entry.GridX = ev.Coord.X;
+                    entry.GridY = ev.Coord.Y;
+                    entry.BaseWorldPosition = basePos;
+                    entry.Root.transform.position = basePos + new Vector3(0f, 1.15f, 0f);
+                    if (entry.DiamondQuad != null && markerMat != null)
+                    {
+                        entry.DiamondQuad.sharedMaterial = markerMat;
+                    }
+                    if (entry.DiamondBillboard != null)
+                    {
+                        entry.DiamondBillboard.targetCamera = cam;
+                    }
+
+                    Color col = new Color(1.0f, 0.86f, 0.34f, 0.85f);
+                    _eventMarkerBlock.Clear();
+                    _eventMarkerBlock.SetColor(BaseColorId, col);
+                    _eventMarkerBlock.SetColor(ColorId, col);
+                    entry.DiamondQuad.SetPropertyBlock(_eventMarkerBlock);
+                    entry.Root.SetActive(!_combatForegroundClearActive && !_townNpcsHiddenForCombat && IsTileVisibleUnderFog(ev.Coord.X, ev.Coord.Y));
+                }
+            }
+
+            _activeEventMarkerCount = count;
+            for (int i = count; i < _eventMarkerPool.Count; i++)
+            {
+                if (_eventMarkerPool[i]?.Root != null)
+                {
+                    _eventMarkerPool[i].Root.SetActive(false);
+                }
+            }
+        }
+
+        private void RefreshEventMarkerVisibility()
+        {
+            bool hiddenForCombat = _combatForegroundClearActive || _townNpcsHiddenForCombat;
+            int limit = Mathf.Min(_activeEventMarkerCount, _eventMarkerPool.Count);
+            for (int i = 0; i < limit; i++)
+            {
+                EventMarkerEntry entry = _eventMarkerPool[i];
+                if (entry == null || entry.Root == null)
+                {
+                    continue;
+                }
+
+                bool visible = !hiddenForCombat && IsTileVisibleUnderFog(entry.GridX, entry.GridY);
+                if (entry.Root.activeSelf != visible)
+                {
+                    entry.Root.SetActive(visible);
+                }
+            }
+        }
+
+        private EventMarkerEntry GetEventMarker(int index)
+        {
+            while (_eventMarkerPool.Count <= index)
+            {
+                GameObject root = new GameObject("ScenarioEventMarker_" + _eventMarkerPool.Count);
+                root.transform.SetParent(_eventMarkerContainer, false);
+
+                GameObject diamondGo = new GameObject("DiamondSparkle");
+                diamondGo.transform.SetParent(root.transform, false);
+                diamondGo.transform.localPosition = Vector3.zero;
+                diamondGo.transform.localScale = new Vector3(0.44f, 0.44f, 1f);
+                diamondGo.AddComponent<MeshFilter>().sharedMesh = _propBillboardQuadMesh;
+                MeshRenderer mr = diamondGo.AddComponent<MeshRenderer>();
+                mr.shadowCastingMode = ShadowCastingMode.Off;
+                mr.receiveShadows = false;
+                PixelBillboard bb = diamondGo.AddComponent<PixelBillboard>();
+
+                root.SetActive(false);
+                _eventMarkerPool.Add(new EventMarkerEntry
+                {
+                    Root = root,
+                    DiamondQuad = mr,
+                    DiamondBillboard = bb
+                });
+            }
+
+            return _eventMarkerPool[index];
+        }
+
+        private static readonly string[] AmbientVillagerUnitIds =
+        {
+            "villager_smith",
+            "villager_tanner",
+            "villager_apothecary",
+            "villager_priestess"
+        };
+
+        private static readonly Vector2Int[][] AmbientVillagerPatrolRoutes =
+        {
+            new[] { new Vector2Int(5, 7), new Vector2Int(6, 7), new Vector2Int(7, 7), new Vector2Int(8, 7) },
+            new[] { new Vector2Int(13, 7), new Vector2Int(14, 7), new Vector2Int(15, 7), new Vector2Int(16, 7) },
+            new[] { new Vector2Int(13, 14), new Vector2Int(14, 14), new Vector2Int(15, 14), new Vector2Int(16, 14) },
+            new[] { new Vector2Int(8, 4), new Vector2Int(8, 5), new Vector2Int(8, 6), new Vector2Int(8, 7) }
+        };
+
+        private void RebuildAmbientVillagers(TileMapData map)
+        {
+            EnsureContainers();
+
+            if (map == null || map.IsDungeon)
+            {
+                for (int i = 0; i < _ambientVillagers.Count; i++)
+                {
+                    AmbientVillagerEntry v = _ambientVillagers[i];
+                    if (v != null)
+                    {
+                        v.IsConfigured = false;
+                        if (v.View != null)
+                        {
+                            v.View.gameObject.SetActive(false);
+                        }
+                    }
+                }
+                return;
+            }
+
+            TMPro.TMP_FontAsset font = _catalog != null ? _catalog.uiFont : null;
+            Color ringColor = new Color(0.95f, 0.78f, 0.30f, 1f);
+
+            for (int i = 0; i < AmbientVillagerUnitIds.Length; i++)
+            {
+                AmbientVillagerEntry entry = GetAmbientVillagerEntry(i);
+                entry.UnitId = AmbientVillagerUnitIds[i];
+                entry.Waypoints.Clear();
+
+                Vector2Int[] route = AmbientVillagerPatrolRoutes[i];
+                for (int w = 0; w < route.Length; w++)
+                {
+                    Vector2Int pt = route[w];
+                    if (IsAmbientVillagerTileValid(map, pt.x, pt.y))
+                    {
+                        entry.Waypoints.Add(pt);
+                    }
+                }
+
+                if (entry.Waypoints.Count == 0)
+                {
+                    entry.IsConfigured = false;
+                    if (entry.View != null)
+                    {
+                        entry.View.gameObject.SetActive(false);
+                    }
+                    continue;
+                }
+
+                entry.IsConfigured = true;
+                entry.TargetWaypointIndex = entry.Waypoints.Count > 1 ? 1 : 0;
+                entry.PatrolDirection = 1;
+                entry.PauseTimer = 0.6f + i * 0.45f;
+                entry.IsMoving = false;
+
+                Vector2Int spawn = entry.Waypoints[0];
+                float elev = GetTileElevation(spawn.x, spawn.y);
+                Vector3 spawnPos = CartographyWorldData.GridToWorld(spawn.x, spawn.y, elev);
+                Material mat = _catalog != null ? _catalog.ResolveCartographyUnitMaterial(entry.UnitId, null) : null;
+
+                entry.View.gameObject.SetActive(true);
+                entry.View.Configure(
+                    entry.UnitId,
+                    string.Empty,
+                    mat,
+                    ringColor,
+                    font,
+                    spriteSize: 1.85f,
+                    showHud: false,
+                    isAllyOverride: true,
+                    catalog: _catalog);
+                entry.View.SetWorldPosition(spawnPos);
+                entry.View.UpdateStats(1, 1, 0, 0, string.Empty, isCurrentTurn: false, isAlive: true);
+                entry.View.SetAnimState(UnitAnimState.Idle);
+                if (_hasBuildingSunShadowState)
+                {
+                    entry.View.UpdateSunShadowAngle(_lastBuildingSunRotation, _lastBuildingSunIsDungeon);
+                }
+            }
+
+            RefreshAmbientVillagerVisibility();
+        }
+
+        private AmbientVillagerEntry GetAmbientVillagerEntry(int index)
+        {
+            while (_ambientVillagers.Count <= index)
+            {
+                GameObject go = new GameObject("AmbientVillager_" + _ambientVillagers.Count);
+                go.transform.SetParent(_ambientVillagerContainer, false);
+                BywaterUnitView view = go.AddComponent<BywaterUnitView>();
+                go.SetActive(false);
+                _ambientVillagers.Add(new AmbientVillagerEntry
+                {
+                    View = view
+                });
+            }
+
+            return _ambientVillagers[index];
+        }
+
+        private bool IsAmbientVillagerTileValid(TileMapData map, int x, int y)
+        {
+            if (map == null || !map.InBounds(x, y))
+            {
+                return false;
+            }
+
+            TileRule rule = map.GetTileRule(map.GetTile(x, y));
+            if (!rule.Passable || rule.NeedsBoat)
+            {
+                return false;
+            }
+
+            if (_cartographyData != null)
+            {
+                if (_cartographyData.GetTile(x, y).IsWater || _cartographyData.IsBlockedByProp(x, y))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private void RefreshAmbientVillagerVisibility()
+        {
+            bool hiddenForCombat = _combatForegroundClearActive || _townNpcsHiddenForCombat;
+            bool isDungeon = _currentMap == null || _currentMap.IsDungeon;
+            if (_ambientVillagerContainer != null)
+            {
+                _ambientVillagerContainer.gameObject.SetActive(!hiddenForCombat && !isDungeon);
+            }
+
+            for (int i = 0; i < _ambientVillagers.Count; i++)
+            {
+                AmbientVillagerEntry entry = _ambientVillagers[i];
+                if (entry == null || entry.View == null)
+                {
+                    continue;
+                }
+
+                if (!entry.IsConfigured || hiddenForCombat || isDungeon)
+                {
+                    entry.View.gameObject.SetActive(false);
+                    continue;
+                }
+
+                CartographyWorldData.WorldToGrid(entry.View.transform.position, out int gx, out int gy);
+                bool visible = IsTileVisibleUnderFog(gx, gy);
+                if (entry.View.gameObject.activeSelf != visible)
+                {
+                    entry.View.gameObject.SetActive(visible);
+                }
+            }
+        }
+
+        private void UpdateAmbientVillagers(float dt)
+        {
+            if (_currentMap == null || _currentMap.IsDungeon || _combatForegroundClearActive || _townNpcsHiddenForCombat || dt <= 0f)
+            {
+                return;
+            }
+
+            const float walkSpeed = 1.15f;
+            for (int i = 0; i < _ambientVillagers.Count; i++)
+            {
+                AmbientVillagerEntry entry = _ambientVillagers[i];
+                if (entry == null || !entry.IsConfigured || entry.View == null || entry.Waypoints.Count <= 1)
+                {
+                    continue;
+                }
+
+                if (entry.PauseTimer > 0f)
+                {
+                    entry.PauseTimer -= dt;
+                    if (entry.IsMoving)
+                    {
+                        entry.IsMoving = false;
+                        entry.View.SetAnimState(UnitAnimState.Idle);
+                    }
+                    continue;
+                }
+
+                Vector2Int targetTile = entry.Waypoints[entry.TargetWaypointIndex];
+                float targetElev = GetTileElevation(targetTile.x, targetTile.y);
+                Vector3 targetPos = CartographyWorldData.GridToWorld(targetTile.x, targetTile.y, targetElev);
+                Vector3 currentPos = entry.View.transform.position;
+                Vector3 delta = targetPos - currentPos;
+                delta.y = 0f;
+                float dist = delta.magnitude;
+
+                if (dist <= 0.04f)
+                {
+                    entry.View.SetWorldPosition(targetPos);
+                    entry.IsMoving = false;
+                    entry.View.SetAnimState(UnitAnimState.Idle);
+                    entry.PauseTimer = 1.35f + ((i % 3) * 0.45f);
+
+                    if (entry.TargetWaypointIndex >= entry.Waypoints.Count - 1)
+                    {
+                        entry.PatrolDirection = -1;
+                    }
+                    else if (entry.TargetWaypointIndex <= 0)
+                    {
+                        entry.PatrolDirection = 1;
+                    }
+                    entry.TargetWaypointIndex = Mathf.Clamp(entry.TargetWaypointIndex + entry.PatrolDirection, 0, entry.Waypoints.Count - 1);
+                    continue;
+                }
+
+                if (!entry.IsMoving)
+                {
+                    entry.IsMoving = true;
+                    entry.View.SetAnimState(UnitAnimState.Walk);
+                }
+
+                if (Mathf.Abs(delta.x) > 0.02f)
+                {
+                    entry.View.SetFacingRight(delta.x >= 0f);
+                }
+
+                Vector3 nextXZ = Vector3.MoveTowards(new Vector3(currentPos.x, 0f, currentPos.z), new Vector3(targetPos.x, 0f, targetPos.z), walkSpeed * dt);
+                CartographyWorldData.WorldToGrid(nextXZ, out int gx, out int gy);
+                float nextElev = GetTileElevation(gx, gy);
+                entry.View.SetWorldPosition(new Vector3(nextXZ.x, nextElev, nextXZ.z));
+
+                bool visible = IsTileVisibleUnderFog(gx, gy);
+                if (entry.View.gameObject.activeSelf != visible)
+                {
+                    entry.View.gameObject.SetActive(visible);
+                }
+            }
         }
 
         public void SetAtmosphereFogAndNight(byte[] states, int width, int height, bool enableFog, float nightFactor)
@@ -1969,10 +2581,35 @@ namespace Realmz.World
                 depthElongation = Mathf.Lerp(1f, 1.30f, lowSunFactor);
             }
 
-            int limit = Mathf.Min(_activePropCount, _propPool.Count);
+            UpdateBuildingShadowsInPool(_propPool, _activePropCount, hasHorizontalSun, worldOffset, depthElongation);
+            UpdateBuildingShadowsInPool(_combatArenaProps, _activeCombatArenaPropCount, hasHorizontalSun, worldOffset, depthElongation);
+
+            for (int i = 0; i < _ambientVillagers.Count; i++)
+            {
+                AmbientVillagerEntry v = _ambientVillagers[i];
+                if (v != null && v.IsConfigured && v.View != null)
+                {
+                    v.View.UpdateSunShadowAngle(sunRotation, isDungeon);
+                }
+            }
+        }
+
+        private static void UpdateBuildingShadowsInPool(
+            List<PropBillboardEntry> pool,
+            int activeCount,
+            bool hasHorizontalSun,
+            Vector3 worldOffset,
+            float depthElongation)
+        {
+            if (pool == null || activeCount <= 0)
+            {
+                return;
+            }
+
+            int limit = Mathf.Min(activeCount, pool.Count);
             for (int i = 0; i < limit; i++)
             {
-                PropBillboardEntry entry = _propPool[i];
+                PropBillboardEntry entry = pool[i];
                 if (entry == null ||
                     entry.IsFloorDecal ||
                     entry.Root == null ||
@@ -2237,7 +2874,7 @@ namespace Realmz.World
 
         private void SyncPropBillboardsIfCameraRotated()
         {
-            if (_activePropCount <= 0)
+            if (_activePropCount <= 0 && _activeCombatArenaPropCount <= 0)
             {
                 return;
             }
@@ -2264,20 +2901,81 @@ namespace Realmz.World
             _lastPropBillboardFwdXZ = fwd;
             _hasLastPropBillboardFwd = true;
             Quaternion yawRot = Quaternion.LookRotation(fwd, Vector3.up);
-            int limit = Mathf.Min(_activePropCount, _propPool.Count);
-            for (int i = 0; i < limit; i++)
-            {
-                PropBillboardEntry entry = _propPool[i];
-                if (entry != null && !entry.IsFloorDecal && entry.Root != null && entry.Root.activeSelf)
-                {
-                    entry.Root.transform.rotation = yawRot;
-                }
-            }
+            SyncPropYawInPool(_propPool, _activePropCount, yawRot);
+            SyncPropYawInPool(_combatArenaProps, _activeCombatArenaPropCount, yawRot);
 
             if (_hasBuildingSunShadowState)
             {
                 UpdateBuildingSunShadows(_lastBuildingSunRotation, _lastBuildingSunIsDungeon);
             }
+        }
+
+        private static void SyncPropYawInPool(List<PropBillboardEntry> pool, int activeCount, Quaternion yawRot)
+        {
+            if (pool == null || activeCount <= 0)
+            {
+                return;
+            }
+
+            int limit = Mathf.Min(activeCount, pool.Count);
+            for (int i = 0; i < limit; i++)
+            {
+                PropBillboardEntry entry = pool[i];
+                if (entry != null && !entry.IsFloorDecal && entry.Root != null && entry.Root.activeSelf)
+                {
+                    entry.Root.transform.rotation = yawRot;
+                }
+            }
+        }
+
+        private PropBillboardEntry GetCombatArenaPropEntry(int index)
+        {
+            return GetOrCreatePropEntryInPool(_combatArenaProps, _combatArenaPropsContainer, "CombatArenaProp_", index);
+        }
+
+        private PropBillboardEntry GetOrCreatePropEntryInPool(
+            List<PropBillboardEntry> pool,
+            Transform parentContainer,
+            string namePrefix,
+            int index)
+        {
+            while (pool.Count <= index)
+            {
+                GameObject go = new GameObject(namePrefix + pool.Count);
+                go.transform.SetParent(parentContainer, false);
+
+                MeshFilter mf = go.AddComponent<MeshFilter>();
+                mf.sharedMesh = _propBillboardQuadMesh;
+
+                MeshRenderer mr = go.AddComponent<MeshRenderer>();
+                mr.shadowCastingMode = ShadowCastingMode.On;
+                mr.receiveShadows = true;
+
+                PixelBillboard bb = go.AddComponent<PixelBillboard>();
+
+                GameObject shadowGo = new GameObject("PropContactShadow");
+                shadowGo.transform.SetParent(go.transform, false);
+                shadowGo.transform.localPosition = new Vector3(0f, 0.010f, 0f);
+                shadowGo.AddComponent<MeshFilter>().sharedMesh = _groundQuadMesh;
+                MeshRenderer shadowMr = shadowGo.AddComponent<MeshRenderer>();
+                shadowMr.shadowCastingMode = ShadowCastingMode.Off;
+                shadowMr.receiveShadows = false;
+                shadowMr.sharedMaterial = GetOrCreatePropContactShadowMaterial();
+                shadowGo.SetActive(false);
+
+                go.SetActive(false);
+
+                pool.Add(new PropBillboardEntry
+                {
+                    Root = go,
+                    Filter = mf,
+                    Renderer = mr,
+                    Billboard = bb,
+                    ContactShadowRenderer = shadowMr
+                });
+            }
+
+            return pool[index];
         }
 
         private StoneBridgeEntry GetBridgeEntry(int index)
@@ -2472,13 +3170,13 @@ namespace Realmz.World
             _arenaBorderLine = go.AddComponent<LineRenderer>();
             _arenaBorderLine.useWorldSpace = true;
             _arenaBorderLine.loop = true;
-            _arenaBorderLine.startWidth = 0.10f;
-            _arenaBorderLine.endWidth = 0.10f;
+            _arenaBorderLine.startWidth = 0.045f;
+            _arenaBorderLine.endWidth = 0.045f;
             _arenaBorderLine.numCornerVertices = 2;
             _arenaBorderLine.shadowCastingMode = ShadowCastingMode.Off;
             _arenaBorderLine.receiveShadows = false;
 
-            Color borderColor = new Color(0.98f, 0.78f, 0.22f, 0.85f);
+            Color borderColor = new Color(0.90f, 0.74f, 0.36f, 0.42f);
             _arenaBorderLine.startColor = borderColor;
             _arenaBorderLine.endColor = borderColor;
 
@@ -2511,6 +3209,9 @@ namespace Realmz.World
             if (_torchLightContainer == null) _torchLightContainer = CreateChildContainer("TorchLights");
             if (_portalContainer == null) _portalContainer = CreateChildContainer("Portals");
             if (_arenaContainer == null) _arenaContainer = CreateChildContainer("CombatArenaFrame");
+            if (_combatArenaPropsContainer == null) _combatArenaPropsContainer = CreateChildContainer("CombatArenaProps");
+            if (_eventMarkerContainer == null) _eventMarkerContainer = CreateChildContainer("ScenarioEventMarkers");
+            if (_ambientVillagerContainer == null) _ambientVillagerContainer = CreateChildContainer("AmbientVillagers");
         }
 
         private void EnsureCartographyComponents()
@@ -2925,6 +3626,12 @@ namespace Realmz.World
             DestroyResource(_portalBeaconTexture);
             _portalBeaconTexture = null;
 
+            DestroyResource(_eventMarkerMaterial);
+            _eventMarkerMaterial = null;
+
+            DestroyResource(_eventMarkerTexture);
+            _eventMarkerTexture = null;
+
             DestroyResource(_propContactShadowMaterial);
             _propContactShadowMaterial = null;
 
@@ -3152,6 +3859,7 @@ namespace Realmz.World
             int gx,
             int gy,
             Camera cam,
+            bool useArenaPool,
             ref int propIdx)
         {
             if (_catalog == null || (CartographyWorldData.DeterministicHash(gx, gy, 919) & 1) != 0)
@@ -3219,7 +3927,9 @@ namespace Realmz.World
             int rotStep = CartographyWorldData.DeterministicHash(gx, gy, 937) & 3;
             Vector3 skirtPos = new Vector3(prop.WorldPosition.x, prop.WorldPosition.y + 0.015f, prop.WorldPosition.z);
 
-            PropBillboardEntry skirt = GetPropEntry(propIdx++);
+            PropBillboardEntry skirt = useArenaPool
+                ? GetCombatArenaPropEntry(propIdx++)
+                : GetPropEntry(propIdx++);
             skirt.Kind = chosenKind;
             skirt.IsFloorDecal = true;
             skirt.IsArenaObstacle = false;
@@ -3372,6 +4082,16 @@ namespace Realmz.World
                     ScaleMaterialWind(entry.OriginalMaterial, windScale);
                 }
             }
+
+            int arenaLimit = Mathf.Min(_activeCombatArenaPropCount, _combatArenaProps.Count);
+            for (int i = 0; i < arenaLimit; i++)
+            {
+                PropBillboardEntry entry = _combatArenaProps[i];
+                if (entry != null && entry.OriginalMaterial != null)
+                {
+                    ScaleMaterialWind(entry.OriginalMaterial, windScale);
+                }
+            }
         }
 
         private void ScaleMaterialWind(Material mat, float windScale)
@@ -3459,6 +4179,77 @@ namespace Realmz.World
                 _portalBeaconTexture,
                 new Color(0.22f, 0.74f, 0.97f, 0.40f));
             return _portalBeaconMaterial;
+        }
+
+        private Material GetOrCreateEventMarkerMaterial()
+        {
+            if (_eventMarkerMaterial != null)
+            {
+                return _eventMarkerMaterial;
+            }
+
+            if (_eventMarkerTexture == null)
+            {
+                _eventMarkerTexture = BuildEventDiamondTexture();
+            }
+
+            _eventMarkerMaterial = CreateTransparentUnlitMaterial(
+                "ScenarioEventMarker_Mat",
+                _eventMarkerTexture,
+                new Color(1.0f, 0.86f, 0.34f, 0.90f));
+            return _eventMarkerMaterial;
+        }
+
+        private static Texture2D BuildEventDiamondTexture()
+        {
+            const int size = 32;
+            Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                name = "ScenarioEventDiamondTex",
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp,
+                hideFlags = HideFlags.HideAndDontSave
+            };
+
+            Color32[] pixels = new Color32[size * size];
+            Color goldCore = new Color(1.0f, 0.95f, 0.65f, 1.0f);
+            Color goldMid = new Color(0.98f, 0.78f, 0.22f, 0.95f);
+            Color goldHalo = new Color(0.96f, 0.66f, 0.16f, 0.45f);
+            Color clear = new Color(0f, 0f, 0f, 0f);
+
+            float half = (size - 1) * 0.5f;
+            for (int y = 0; y < size; y++)
+            {
+                float ny = (y - half) / half;
+                for (int x = 0; x < size; x++)
+                {
+                    float nx = (x - half) / half;
+                    float diamond = Mathf.Abs(nx) * 1.15f + Mathf.Abs(ny) * 0.95f;
+                    bool sparkleCross = (Mathf.Abs(nx) < 0.08f && Mathf.Abs(ny) < 0.92f) ||
+                                        (Mathf.Abs(ny) < 0.08f && Mathf.Abs(nx) < 0.78f);
+
+                    if (diamond <= 0.26f)
+                    {
+                        pixels[y * size + x] = goldCore;
+                    }
+                    else if (diamond <= 0.54f || sparkleCross)
+                    {
+                        pixels[y * size + x] = goldMid;
+                    }
+                    else if (diamond <= 0.78f)
+                    {
+                        pixels[y * size + x] = goldHalo;
+                    }
+                    else
+                    {
+                        pixels[y * size + x] = clear;
+                    }
+                }
+            }
+
+            tex.SetPixels32(pixels);
+            tex.Apply(false, true);
+            return tex;
         }
 
         private static Material CreateTransparentUnlitMaterial(string matName, Texture2D tex, Color baseColor)

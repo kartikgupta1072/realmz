@@ -55,6 +55,47 @@ namespace Realmz.Cartography
             public Bounds Bounds;
             public readonly List<FoliageBatch> Batches = new List<FoliageBatch>(4);
             public readonly List<FoliageBatch> MarshBatches = new List<FoliageBatch>(4);
+            public int TotalCardCount;
+            public int PopulatedTileCount;
+            public int RootCollarCardCount;
+        }
+
+        private sealed class OutdoorChunkScratch
+        {
+            public readonly List<Matrix4x4> Matrices = new List<Matrix4x4>(4096);
+            public readonly List<float> Variants = new List<float>(4096);
+            public readonly List<float> WindPhases = new List<float>(4096);
+            public readonly List<Vector4> Tints = new List<Vector4>(4096);
+            public readonly List<float> FrameCounts = new List<float>(4096);
+            public readonly List<float> AnimFps = new List<float>(4096);
+            public readonly List<float> FlipXs = new List<float>(4096);
+
+            public readonly List<Matrix4x4> MarshMatrices = new List<Matrix4x4>(1024);
+            public readonly List<float> MarshVariants = new List<float>(1024);
+            public readonly List<float> MarshWindPhases = new List<float>(1024);
+            public readonly List<Vector4> MarshTints = new List<Vector4>(1024);
+            public readonly List<float> MarshFrameCounts = new List<float>(1024);
+            public readonly List<float> MarshAnimFps = new List<float>(1024);
+            public readonly List<float> MarshFlipXs = new List<float>(1024);
+
+            public void Clear()
+            {
+                Matrices.Clear();
+                Variants.Clear();
+                WindPhases.Clear();
+                Tints.Clear();
+                FrameCounts.Clear();
+                AnimFps.Clear();
+                FlipXs.Clear();
+
+                MarshMatrices.Clear();
+                MarshVariants.Clear();
+                MarshWindPhases.Clear();
+                MarshTints.Clear();
+                MarshFrameCounts.Clear();
+                MarshAnimFps.Clear();
+                MarshFlipXs.Clear();
+            }
         }
 
         private struct RootCollarCard
@@ -74,6 +115,9 @@ namespace Realmz.Cartography
 
         private Mesh _cardMesh;
         private bool _hasBuilt;
+        private int _builtWidth;
+        private int _builtHeight;
+        private bool _builtSplitMarsh;
 
         private void Awake()
         {
@@ -218,6 +262,10 @@ namespace Realmz.Cartography
             int height = data.Height;
             int chunksX = Mathf.CeilToInt(width / (float)ChunkSizeTiles);
             int chunksY = Mathf.CeilToInt(height / (float)ChunkSizeTiles);
+            bool splitMarsh = marshFoliageMaterial != null;
+            _builtWidth = width;
+            _builtHeight = height;
+            _builtSplitMarsh = splitMarsh;
 
             if (data.IsDungeon)
             {
@@ -242,8 +290,168 @@ namespace Realmz.Cartography
                 return;
             }
 
-            List<RootCollarCard>[] collarBuckets = new List<RootCollarCard>[chunksX * chunksY];
+            List<RootCollarCard>[] collarBuckets = chunksX > 0 && chunksY > 0
+                ? CollectRootCollarBuckets(data, 0, chunksX - 1, 0, chunksY - 1, width, height)
+                : System.Array.Empty<List<RootCollarCard>>();
+
+            OutdoorChunkScratch scratch = new OutdoorChunkScratch();
+            int total = 0;
+            int openTiles = 0;
             int collarCardsPlaced = 0;
+
+            for (int cy = 0; cy < chunksY; cy++)
+            {
+                int yStart = cy * ChunkSizeTiles;
+                int yEnd = Mathf.Min(height, yStart + ChunkSizeTiles);
+
+                for (int cx = 0; cx < chunksX; cx++)
+                {
+                    int xStart = cx * ChunkSizeTiles;
+                    int xEnd = Mathf.Min(width, xStart + ChunkSizeTiles);
+
+                    FoliageChunk chunk = new FoliageChunk();
+                    List<RootCollarCard> collarBucket = collarBuckets[cy * chunksX + cx];
+                    PopulateOutdoorChunk(
+                        data,
+                        xStart,
+                        xEnd,
+                        yStart,
+                        yEnd,
+                        collarBucket,
+                        splitMarsh,
+                        removeBlockedTileCounts: false,
+                        scratch,
+                        chunk);
+
+                    total += chunk.TotalCardCount;
+                    openTiles += chunk.PopulatedTileCount;
+                    collarCardsPlaced += chunk.RootCollarCardCount;
+                    _chunks.Add(chunk);
+                }
+            }
+
+            totalCardCount = total;
+            populatedTileCount = openTiles;
+            rootCollarCardCount = collarCardsPlaced;
+            _hasBuilt = true;
+        }
+
+        /// <summary>
+        /// Rebuilds only the 16x16 outdoor chunks overlapping the specified tile bounds without
+        /// reallocating or rebuilding unaffected chunks. Falls back to full RebuildScatter when needed.
+        /// </summary>
+        public void UpdateScatterForRegion(CartographyWorldData data, int minTileX, int maxTileX, int minTileY, int maxTileY)
+        {
+            if (!_hasBuilt || data == null || data.IsDungeon)
+            {
+                RebuildScatter(data);
+                return;
+            }
+
+            int width = data.Width;
+            int height = data.Height;
+            int chunksX = Mathf.CeilToInt(width / (float)ChunkSizeTiles);
+            int chunksY = Mathf.CeilToInt(height / (float)ChunkSizeTiles);
+            bool splitMarsh = marshFoliageMaterial != null;
+            if (_builtWidth != width ||
+                _builtHeight != height ||
+                _chunks.Count != chunksX * chunksY ||
+                _builtSplitMarsh != splitMarsh)
+            {
+                RebuildScatter(data);
+                return;
+            }
+
+            if (width <= 0 || height <= 0 ||
+                minTileX > maxTileX || minTileY > maxTileY ||
+                maxTileX < 0 || minTileX >= width ||
+                maxTileY < 0 || minTileY >= height)
+            {
+                return;
+            }
+
+            EnsureCardMesh();
+
+            int clampedMinX = Mathf.Clamp(minTileX, 0, width - 1);
+            int clampedMaxX = Mathf.Clamp(maxTileX, 0, width - 1);
+            int clampedMinY = Mathf.Clamp(minTileY, 0, height - 1);
+            int clampedMaxY = Mathf.Clamp(maxTileY, 0, height - 1);
+
+            int minChunkX = clampedMinX / ChunkSizeTiles;
+            int maxChunkX = clampedMaxX / ChunkSizeTiles;
+            int minChunkY = clampedMinY / ChunkSizeTiles;
+            int maxChunkY = clampedMaxY / ChunkSizeTiles;
+
+            int regionChunksX = maxChunkX - minChunkX + 1;
+            List<RootCollarCard>[] collarBuckets = CollectRootCollarBuckets(
+                data,
+                minChunkX,
+                maxChunkX,
+                minChunkY,
+                maxChunkY,
+                width,
+                height);
+
+            OutdoorChunkScratch scratch = new OutdoorChunkScratch();
+
+            for (int cy = minChunkY; cy <= maxChunkY; cy++)
+            {
+                int yStart = cy * ChunkSizeTiles;
+                int yEnd = Mathf.Min(height, yStart + ChunkSizeTiles);
+
+                for (int cx = minChunkX; cx <= maxChunkX; cx++)
+                {
+                    int xStart = cx * ChunkSizeTiles;
+                    int xEnd = Mathf.Min(width, xStart + ChunkSizeTiles);
+
+                    int chunkIdx = cy * chunksX + cx;
+                    FoliageChunk chunk = _chunks[chunkIdx];
+                    totalCardCount -= chunk.TotalCardCount;
+                    populatedTileCount -= chunk.PopulatedTileCount;
+                    rootCollarCardCount -= chunk.RootCollarCardCount;
+
+                    chunk.Batches.Clear();
+                    chunk.MarshBatches.Clear();
+
+                    int bucketIdx = (cy - minChunkY) * regionChunksX + (cx - minChunkX);
+                    List<RootCollarCard> collarBucket = collarBuckets[bucketIdx];
+                    PopulateOutdoorChunk(
+                        data,
+                        xStart,
+                        xEnd,
+                        yStart,
+                        yEnd,
+                        collarBucket,
+                        splitMarsh,
+                        removeBlockedTileCounts: true,
+                        scratch,
+                        chunk);
+
+                    totalCardCount += chunk.TotalCardCount;
+                    populatedTileCount += chunk.PopulatedTileCount;
+                    rootCollarCardCount += chunk.RootCollarCardCount;
+                }
+            }
+        }
+
+        private static List<RootCollarCard>[] CollectRootCollarBuckets(
+            CartographyWorldData data,
+            int minChunkX,
+            int maxChunkX,
+            int minChunkY,
+            int maxChunkY,
+            int width,
+            int height)
+        {
+            int regionChunksX = maxChunkX - minChunkX + 1;
+            int regionChunksY = maxChunkY - minChunkY + 1;
+            List<RootCollarCard>[] collarBuckets = new List<RootCollarCard>[regionChunksX * regionChunksY];
+
+            int regionTileMinX = minChunkX * ChunkSizeTiles;
+            int regionTileMaxX = Mathf.Min(width, (maxChunkX + 1) * ChunkSizeTiles) - 1;
+            int regionTileMinY = minChunkY * ChunkSizeTiles;
+            int regionTileMaxY = Mathf.Min(height, (maxChunkY + 1) * ChunkSizeTiles) - 1;
+
             IReadOnlyList<CartographyPropPlacement> props = data.Props;
             for (int p = 0; p < props.Count; p++)
             {
@@ -255,6 +463,12 @@ namespace Realmz.Cartography
 
                 CartographyWorldData.WorldToGrid(prop.WorldPosition, out int ax, out int ay);
                 if (!data.InBounds(ax, ay))
+                {
+                    continue;
+                }
+
+                if (ax < regionTileMinX - 2 || ax > regionTileMaxX + 2 ||
+                    ay < regionTileMinY - 2 || ay > regionTileMaxY + 2)
                 {
                     continue;
                 }
@@ -283,6 +497,13 @@ namespace Realmz.Cartography
                         continue;
                     }
 
+                    int chunkX = tx / ChunkSizeTiles;
+                    int chunkY = ty / ChunkSizeTiles;
+                    if (chunkX < minChunkX || chunkX > maxChunkX || chunkY < minChunkY || chunkY > maxChunkY)
+                    {
+                        continue;
+                    }
+
                     CartographyTile tile = data.GetTile(tx, ty);
                     if (tile.IsWater ||
                         tile.CobbleWeight > 0.45f ||
@@ -292,14 +513,12 @@ namespace Realmz.Cartography
                         continue;
                     }
 
-                    int chunkX = tx / ChunkSizeTiles;
-                    int chunkY = ty / ChunkSizeTiles;
-                    int chunkIdx = chunkY * chunksX + chunkX;
-                    List<RootCollarCard> bucket = collarBuckets[chunkIdx];
+                    int bucketIdx = (chunkY - minChunkY) * regionChunksX + (chunkX - minChunkX);
+                    List<RootCollarCard> bucket = collarBuckets[bucketIdx];
                     if (bucket == null)
                     {
                         bucket = new List<RootCollarCard>(16);
-                        collarBuckets[chunkIdx] = bucket;
+                        collarBuckets[bucketIdx] = bucket;
                     }
 
                     float scaleW = 0.72f + (((h >> 16) & 0x1F) / 31f) * 0.28f;
@@ -326,194 +545,178 @@ namespace Realmz.Cartography
                         AnimFps = fps,
                         FlipX = flipX
                     });
-                    collarCardsPlaced++;
                 }
             }
 
-            List<Matrix4x4> matrices = new List<Matrix4x4>(4096);
-            List<float> variants = new List<float>(4096);
-            List<float> windPhases = new List<float>(4096);
-            List<Vector4> tints = new List<Vector4>(4096);
-            List<float> frameCounts = new List<float>(4096);
-            List<float> animFps = new List<float>(4096);
-            List<float> flipXs = new List<float>(4096);
+            return collarBuckets;
+        }
 
-            List<Matrix4x4> marshMatrices = new List<Matrix4x4>(1024);
-            List<float> marshVariants = new List<float>(1024);
-            List<float> marshWindPhases = new List<float>(1024);
-            List<Vector4> marshTints = new List<Vector4>(1024);
-            List<float> marshFrameCounts = new List<float>(1024);
-            List<float> marshAnimFps = new List<float>(1024);
-            List<float> marshFlipXs = new List<float>(1024);
+        private void PopulateOutdoorChunk(
+            CartographyWorldData data,
+            int xStart,
+            int xEnd,
+            int yStart,
+            int yEnd,
+            List<RootCollarCard> collarBucket,
+            bool splitMarsh,
+            bool removeBlockedTileCounts,
+            OutdoorChunkScratch scratch,
+            FoliageChunk chunk)
+        {
+            scratch.Clear();
 
             System.Span<int> strataPass0 = stackalloc int[25];
             System.Span<int> strataPass1 = stackalloc int[25];
 
-            int total = 0;
-            int openTiles = 0;
-            bool splitMarsh = marshFoliageMaterial != null;
+            float minElev = float.MaxValue;
+            float maxElev = float.MinValue;
+            int chunkOpenTiles = 0;
 
-            for (int cy = 0; cy < chunksY; cy++)
+            for (int y = yStart; y < yEnd; y++)
             {
-                int yStart = cy * ChunkSizeTiles;
-                int yEnd = Mathf.Min(height, yStart + ChunkSizeTiles);
-
-                for (int cx = 0; cx < chunksX; cx++)
+                for (int x = xStart; x < xEnd; x++)
                 {
-                    int xStart = cx * ChunkSizeTiles;
-                    int xEnd = Mathf.Min(width, xStart + ChunkSizeTiles);
-
-                    matrices.Clear();
-                    variants.Clear();
-                    windPhases.Clear();
-                    tints.Clear();
-                    frameCounts.Clear();
-                    animFps.Clear();
-                    flipXs.Clear();
-
-                    marshMatrices.Clear();
-                    marshVariants.Clear();
-                    marshWindPhases.Clear();
-                    marshTints.Clear();
-                    marshFrameCounts.Clear();
-                    marshAnimFps.Clear();
-                    marshFlipXs.Clear();
-
-                    float minElev = float.MaxValue;
-                    float maxElev = float.MinValue;
-
-                    for (int y = yStart; y < yEnd; y++)
+                    CartographyTile tile = data.GetTile(x, y);
+                    if (tile.BlocksFoliage || tile.IsWater || tile.BiomeZone == CartographyBiomeZone.Blocked)
                     {
-                        for (int x = xStart; x < xEnd; x++)
+                        if (removeBlockedTileCounts)
                         {
-                            CartographyTile tile = data.GetTile(x, y);
-                            if (tile.BlocksFoliage || tile.IsWater || tile.BiomeZone == CartographyBiomeZone.Blocked)
-                            {
-                                continue;
-                            }
-
-                            int tileHash = CartographyWorldData.DeterministicHash(x, y, 107);
-                            int countRange = MaxCardsPerOpenTile - MinCardsPerOpenTile + 1;
-                            int cardCount = MinCardsPerOpenTile + (tileHash % countRange);
-
-                            if (tile.BiomeZone == CartographyBiomeZone.SunlitWildflower)
-                            {
-                                cardCount = Mathf.Clamp(cardCount + 3, MinCardsPerOpenTile, MaxCardsPerOpenTile);
-                            }
-
-                            openTiles++;
-                            _tileCounts[PackKey(x, y)] = cardCount;
-
-                            if (tile.Elevation < minElev) minElev = tile.Elevation;
-                            if (tile.Elevation > maxElev) maxElev = tile.Elevation;
-
-                            FillShuffledStrata25(strataPass0, tileHash);
-                            if (cardCount > 25)
-                            {
-                                FillShuffledStrata25(strataPass1, tileHash ^ 0x517cc1b7);
-                            }
-
-                            bool openWest = data.InBounds(x - 1, y) && !data.GetTile(x - 1, y).BlocksFoliage && !data.GetTile(x - 1, y).IsWater;
-                            bool openEast = data.InBounds(x + 1, y) && !data.GetTile(x + 1, y).BlocksFoliage && !data.GetTile(x + 1, y).IsWater;
-                            bool openNorth = data.InBounds(x, y - 1) && !data.GetTile(x, y - 1).BlocksFoliage && !data.GetTile(x, y - 1).IsWater;
-                            bool openSouth = data.InBounds(x, y + 1) && !data.GetTile(x, y + 1).BlocksFoliage && !data.GetTile(x, y + 1).IsWater;
-
-                            bool useMarsh = splitMarsh && (tile.BiomeZone == CartographyBiomeZone.RiverbankReed || tile.MudWeight >= 0.35f);
-                            List<Matrix4x4> dstMatrices = useMarsh ? marshMatrices : matrices;
-                            List<float> dstVariants = useMarsh ? marshVariants : variants;
-                            List<float> dstWind = useMarsh ? marshWindPhases : windPhases;
-                            List<Vector4> dstTints = useMarsh ? marshTints : tints;
-                            List<float> dstFrames = useMarsh ? marshFrameCounts : frameCounts;
-                            List<float> dstFps = useMarsh ? marshAnimFps : animFps;
-                            List<float> dstFlips = useMarsh ? marshFlipXs : flipXs;
-
-                            for (int i = 0; i < cardCount; i++)
-                            {
-                                int h = CartographyWorldData.DeterministicHash(x * 37 + i, y * 53 + i * 7, 911);
-                                int strataIndex = (i < 25) ? strataPass0[i] : strataPass1[i - 25];
-                                Vector2 localXY = ComputeCellOffsetFromStrata(strataIndex, h);
-                                if (openWest && openEast)
-                                {
-                                    localXY.x = Mathf.Lerp(-0.04f, 1.04f, localXY.x);
-                                }
-                                if (openNorth && openSouth)
-                                {
-                                    localXY.y = Mathf.Lerp(-0.04f, 1.04f, localXY.y);
-                                }
-
-                                float wx = x + localXY.x;
-                                float wz = -(y + localXY.y);
-
-                                float scaleW = 0.88f + (((h >> 16) & 0x1F) / 31f) * 0.34f;
-                                float scaleH = 0.84f + (((h >> 21) & 0x1F) / 31f) * 0.42f;
-
-                                int variant = PickVariantForBiome(tile.BiomeZone, h);
-                                float windPhase = ((h >> 12) & 0xFF) / 255f;
-                                float fps = 5.5f + (((h >> 26) & 0x0F) / 15f) * 3.0f;
-                                Vector4 tint = ComputeCardTint(tile.BiomeZone, wx, wz, h);
-                                float flipX = ((h >> 3) & 1) == 1 ? 1f : 0f;
-
-                                dstMatrices.Add(Matrix4x4.TRS(
-                                    new Vector3(wx, tile.Elevation, wz),
-                                    Quaternion.identity,
-                                    new Vector3(scaleW, scaleH, 1.0f)));
-                                dstVariants.Add(variant);
-                                dstWind.Add(windPhase);
-                                dstTints.Add(tint);
-                                dstFrames.Add(8f);
-                                dstFps.Add(fps);
-                                dstFlips.Add(flipX);
-                            }
+                            _tileCounts.Remove(PackKey(x, y));
                         }
+                        continue;
                     }
 
-                    List<RootCollarCard> collarBucket = collarBuckets[cy * chunksX + cx];
-                    if (collarBucket != null)
+                    int tileHash = CartographyWorldData.DeterministicHash(x, y, 107);
+                    int countRange = MaxCardsPerOpenTile - MinCardsPerOpenTile + 1;
+                    int cardCount = MinCardsPerOpenTile + (tileHash % countRange);
+
+                    if (tile.BiomeZone == CartographyBiomeZone.SunlitWildflower)
                     {
-                        for (int ci = 0; ci < collarBucket.Count; ci++)
+                        cardCount = Mathf.Clamp(cardCount + 3, MinCardsPerOpenTile, MaxCardsPerOpenTile);
+                    }
+
+                    chunkOpenTiles++;
+                    _tileCounts[PackKey(x, y)] = cardCount;
+
+                    if (tile.Elevation < minElev) minElev = tile.Elevation;
+                    if (tile.Elevation > maxElev) maxElev = tile.Elevation;
+
+                    FillShuffledStrata25(strataPass0, tileHash);
+                    if (cardCount > 25)
+                    {
+                        FillShuffledStrata25(strataPass1, tileHash ^ 0x517cc1b7);
+                    }
+
+                    bool openWest = data.InBounds(x - 1, y) && !data.GetTile(x - 1, y).BlocksFoliage && !data.GetTile(x - 1, y).IsWater;
+                    bool openEast = data.InBounds(x + 1, y) && !data.GetTile(x + 1, y).BlocksFoliage && !data.GetTile(x + 1, y).IsWater;
+                    bool openNorth = data.InBounds(x, y - 1) && !data.GetTile(x, y - 1).BlocksFoliage && !data.GetTile(x, y - 1).IsWater;
+                    bool openSouth = data.InBounds(x, y + 1) && !data.GetTile(x, y + 1).BlocksFoliage && !data.GetTile(x, y + 1).IsWater;
+
+                    bool useMarsh = splitMarsh && (tile.BiomeZone == CartographyBiomeZone.RiverbankReed || tile.MudWeight >= 0.35f);
+                    List<Matrix4x4> dstMatrices = useMarsh ? scratch.MarshMatrices : scratch.Matrices;
+                    List<float> dstVariants = useMarsh ? scratch.MarshVariants : scratch.Variants;
+                    List<float> dstWind = useMarsh ? scratch.MarshWindPhases : scratch.WindPhases;
+                    List<Vector4> dstTints = useMarsh ? scratch.MarshTints : scratch.Tints;
+                    List<float> dstFrames = useMarsh ? scratch.MarshFrameCounts : scratch.FrameCounts;
+                    List<float> dstFps = useMarsh ? scratch.MarshAnimFps : scratch.AnimFps;
+                    List<float> dstFlips = useMarsh ? scratch.MarshFlipXs : scratch.FlipXs;
+
+                    for (int i = 0; i < cardCount; i++)
+                    {
+                        int h = CartographyWorldData.DeterministicHash(x * 37 + i, y * 53 + i * 7, 911);
+                        int strataIndex = (i < 25) ? strataPass0[i] : strataPass1[i - 25];
+                        Vector2 localXY = ComputeCellOffsetFromStrata(strataIndex, h);
+                        if (openWest && openEast)
                         {
-                            RootCollarCard card = collarBucket[ci];
-                            float cardElev = card.Matrix.m13;
-                            if (cardElev < minElev) minElev = cardElev;
-                            if (cardElev > maxElev) maxElev = cardElev;
-
-                            matrices.Add(card.Matrix);
-                            variants.Add(card.Variant);
-                            windPhases.Add(card.WindPhase);
-                            tints.Add(card.Tint);
-                            frameCounts.Add(card.FrameCount);
-                            animFps.Add(card.AnimFps);
-                            flipXs.Add(card.FlipX);
+                            localXY.x = Mathf.Lerp(-0.04f, 1.04f, localXY.x);
                         }
-                    }
+                        if (openNorth && openSouth)
+                        {
+                            localXY.y = Mathf.Lerp(-0.04f, 1.04f, localXY.y);
+                        }
 
-                    FoliageChunk chunk = new FoliageChunk();
-                    int chunkTotal = matrices.Count + marshMatrices.Count;
-                    if (chunkTotal > 0)
-                    {
-                        Vector3 boundsMin = new Vector3(xStart - 0.35f, minElev - 0.1f, -yEnd - 0.35f);
-                        Vector3 boundsMax = new Vector3(xEnd + 0.35f, maxElev + CardHeightMeters * 1.35f, -yStart + 0.35f);
-                        chunk.Bounds = new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin);
+                        float wx = x + localXY.x;
+                        float wz = -(y + localXY.y);
 
-                        total += chunkTotal;
-                        BuildBatchesFromLists(chunk.Batches, matrices, variants, windPhases, tints, frameCounts, animFps, flipXs);
-                        BuildBatchesFromLists(chunk.MarshBatches, marshMatrices, marshVariants, marshWindPhases, marshTints, marshFrameCounts, marshAnimFps, marshFlipXs);
-                    }
-                    else
-                    {
-                        Vector3 center = new Vector3((xStart + xEnd) * 0.5f, 0f, -(yStart + yEnd) * 0.5f);
-                        Vector3 size = new Vector3(xEnd - xStart, 1f, yEnd - yStart);
-                        chunk.Bounds = new Bounds(center, size);
-                    }
+                        float scaleW = 0.88f + (((h >> 16) & 0x1F) / 31f) * 0.34f;
+                        float scaleH = 0.84f + (((h >> 21) & 0x1F) / 31f) * 0.42f;
 
-                    _chunks.Add(chunk);
+                        int variant = PickVariantForBiome(tile.BiomeZone, h);
+                        float windPhase = ((h >> 12) & 0xFF) / 255f;
+                        float fps = 5.5f + (((h >> 26) & 0x0F) / 15f) * 3.0f;
+                        Vector4 tint = ComputeCardTint(tile.BiomeZone, wx, wz, h);
+                        float flipX = ((h >> 3) & 1) == 1 ? 1f : 0f;
+
+                        dstMatrices.Add(Matrix4x4.TRS(
+                            new Vector3(wx, tile.Elevation, wz),
+                            Quaternion.identity,
+                            new Vector3(scaleW, scaleH, 1.0f)));
+                        dstVariants.Add(variant);
+                        dstWind.Add(windPhase);
+                        dstTints.Add(tint);
+                        dstFrames.Add(8f);
+                        dstFps.Add(fps);
+                        dstFlips.Add(flipX);
+                    }
                 }
             }
 
-            totalCardCount = total;
-            populatedTileCount = openTiles;
-            rootCollarCardCount = collarCardsPlaced;
-            _hasBuilt = true;
+            int collarCount = collarBucket != null ? collarBucket.Count : 0;
+            if (collarBucket != null)
+            {
+                for (int ci = 0; ci < collarBucket.Count; ci++)
+                {
+                    RootCollarCard card = collarBucket[ci];
+                    float cardElev = card.Matrix.m13;
+                    if (cardElev < minElev) minElev = cardElev;
+                    if (cardElev > maxElev) maxElev = cardElev;
+
+                    scratch.Matrices.Add(card.Matrix);
+                    scratch.Variants.Add(card.Variant);
+                    scratch.WindPhases.Add(card.WindPhase);
+                    scratch.Tints.Add(card.Tint);
+                    scratch.FrameCounts.Add(card.FrameCount);
+                    scratch.AnimFps.Add(card.AnimFps);
+                    scratch.FlipXs.Add(card.FlipX);
+                }
+            }
+
+            int chunkTotal = scratch.Matrices.Count + scratch.MarshMatrices.Count;
+            if (chunkTotal > 0)
+            {
+                Vector3 boundsMin = new Vector3(xStart - 0.35f, minElev - 0.1f, -yEnd - 0.35f);
+                Vector3 boundsMax = new Vector3(xEnd + 0.35f, maxElev + CardHeightMeters * 1.35f, -yStart + 0.35f);
+                chunk.Bounds = new Bounds((boundsMin + boundsMax) * 0.5f, boundsMax - boundsMin);
+
+                BuildBatchesFromLists(
+                    chunk.Batches,
+                    scratch.Matrices,
+                    scratch.Variants,
+                    scratch.WindPhases,
+                    scratch.Tints,
+                    scratch.FrameCounts,
+                    scratch.AnimFps,
+                    scratch.FlipXs);
+                BuildBatchesFromLists(
+                    chunk.MarshBatches,
+                    scratch.MarshMatrices,
+                    scratch.MarshVariants,
+                    scratch.MarshWindPhases,
+                    scratch.MarshTints,
+                    scratch.MarshFrameCounts,
+                    scratch.MarshAnimFps,
+                    scratch.MarshFlipXs);
+            }
+            else
+            {
+                Vector3 center = new Vector3((xStart + xEnd) * 0.5f, 0f, -(yStart + yEnd) * 0.5f);
+                Vector3 size = new Vector3(xEnd - xStart, 1f, yEnd - yStart);
+                chunk.Bounds = new Bounds(center, size);
+            }
+
+            chunk.TotalCardCount = chunkTotal;
+            chunk.PopulatedTileCount = chunkOpenTiles;
+            chunk.RootCollarCardCount = collarCount;
         }
 
         /// <summary>
@@ -543,6 +746,9 @@ namespace Realmz.Cartography
             int height = data.Height;
             int chunksX = Mathf.CeilToInt(width / (float)ChunkSizeTiles);
             int chunksY = Mathf.CeilToInt(height / (float)ChunkSizeTiles);
+            _builtWidth = width;
+            _builtHeight = height;
+            _builtSplitMarsh = false;
 
             List<Matrix4x4> matrices = new List<Matrix4x4>(512);
             List<float> variants = new List<float>(512);

@@ -99,6 +99,7 @@ namespace RealmzCore.Exploration
         private readonly AStarPathfinder _pathfinder;
         private readonly HashSet<string> _clearedEncounterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, int> _zoneCooldownUntilTurn = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _scenarioFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         public ExplorationSession(
             IReadOnlyDictionary<string, TileMapData> maps,
@@ -161,6 +162,7 @@ namespace RealmzCore.Exploration
             PostCombatGraceStepsRemaining = Math.Max(0, initialPostCombatGraceSteps);
             Weather = initialWeather;
             BalanceOverrides = balanceOverrides ?? BalanceOverrides.CreateDefault();
+            QuestJournal = new QuestJournalState(_scenarioFlags, BalanceOverrides);
 
             _fogMaps = new Dictionary<string, FogOfWarMap>(StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<string, TileMapData> kvp in _maps)
@@ -206,12 +208,14 @@ namespace RealmzCore.Exploration
         public int PostCombatGraceStepsRemaining { get; private set; }
         public IDiceRoller Roller => _roller;
         public IReadOnlyCollection<string> ClearedEncounterIds => _clearedEncounterIds;
+        public HashSet<string> ScenarioFlags => _scenarioFlags;
         public IReadOnlyDictionary<string, int> ZoneCooldownUntilTurns => _zoneCooldownUntilTurn;
         public FogOfWarMap FogOfWar => GetFogMap(CurrentMap.MapId);
         public IReadOnlyDictionary<string, FogOfWarMap> FogMaps => _fogMaps;
         public int CurrentVisionRadius => FogOfWar.CurrentVisionRadius;
         public WeatherState Weather { get; private set; }
         public BalanceOverrides BalanceOverrides { get; }
+        public QuestJournalState QuestJournal { get; }
 
         public FogOfWarMap GetFogMap(string mapId)
         {
@@ -346,7 +350,7 @@ namespace RealmzCore.Exploration
             return true;
         }
 
-        private bool HasConsciousScout()
+        public bool HasConsciousScout()
         {
             for (int i = 0; i < Party.Members.Count; i++)
             {
@@ -498,7 +502,8 @@ namespace RealmzCore.Exploration
             int postCombatGraceSteps = 0,
             IEnumerable<KeyValuePair<string, int>>? zoneCooldowns = null,
             WeatherState? weather = null,
-            double worldClockMinutes = -1.0)
+            double worldClockMinutes = -1.0,
+            IEnumerable<string>? scenarioFlags = null)
         {
             TurnCount = Math.Max(0, turnCount);
             if (worldClockMinutes >= 0.0)
@@ -546,6 +551,11 @@ namespace RealmzCore.Exploration
                         _zoneCooldownUntilTurn[kvp.Key] = kvp.Value;
                     }
                 }
+            }
+
+            if (scenarioFlags != null)
+            {
+                ClearAndRestoreScenarioFlags(scenarioFlags);
             }
 
             RefreshFogOfWar();
@@ -1290,6 +1300,332 @@ namespace RealmzCore.Exploration
             }
 
             return eligible.Count;
+        }
+
+        public bool HasScenarioFlag(string flag)
+        {
+            return !string.IsNullOrWhiteSpace(flag) && _scenarioFlags.Contains(flag.Trim());
+        }
+
+        public void SetScenarioFlag(string flag)
+        {
+            if (!string.IsNullOrWhiteSpace(flag))
+            {
+                _scenarioFlags.Add(flag.Trim());
+            }
+        }
+
+        public void ClearAndRestoreScenarioFlags(IEnumerable<string>? flags)
+        {
+            _scenarioFlags.Clear();
+            if (flags == null)
+            {
+                return;
+            }
+
+            foreach (string flag in flags)
+            {
+                if (!string.IsNullOrWhiteSpace(flag))
+                {
+                    _scenarioFlags.Add(flag.Trim());
+                }
+            }
+        }
+
+        public IReadOnlyList<ScenarioEventNode> GetActiveEventsOnCurrentMap()
+        {
+            IReadOnlyList<ScenarioEventNode> mapEvents = ScenarioEventCatalog.GetEventsForMap(CurrentMap.MapId);
+            if (mapEvents.Count == 0)
+            {
+                return Array.Empty<ScenarioEventNode>();
+            }
+
+            List<ScenarioEventNode> active = new List<ScenarioEventNode>(mapEvents.Count);
+            for (int i = 0; i < mapEvents.Count; i++)
+            {
+                ScenarioEventNode ev = mapEvents[i];
+                if (!string.IsNullOrWhiteSpace(ev.OneTimeFlag) && HasScenarioFlag(ev.OneTimeFlag))
+                {
+                    continue;
+                }
+
+                active.Add(ev);
+            }
+
+            return active;
+        }
+
+        public ScenarioEventNode? TryGetInteractableEventAt(GridCoord coord)
+        {
+            IReadOnlyList<ScenarioEventNode> active = GetActiveEventsOnCurrentMap();
+            ScenarioEventNode? adjacentMatch = null;
+            for (int i = 0; i < active.Count; i++)
+            {
+                ScenarioEventNode ev = active[i];
+                int dist = ev.Coord.ChebyshevDistance(coord);
+                if (dist == 0)
+                {
+                    return ev;
+                }
+
+                if (dist == 1 && adjacentMatch == null)
+                {
+                    adjacentMatch = ev;
+                }
+            }
+
+            return adjacentMatch;
+        }
+
+        public ScenarioChoiceResolution ResolveScenarioChoice(ScenarioEventNode ev, string choiceId)
+        {
+            if (ev == null)
+            {
+                throw new ArgumentNullException(nameof(ev));
+            }
+
+            ScenarioChoiceOption? option = null;
+            for (int i = 0; i < ev.Choices.Count; i++)
+            {
+                if (string.Equals(ev.Choices[i].Id, choiceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    option = ev.Choices[i];
+                    break;
+                }
+            }
+
+            if (option == null)
+            {
+                return new ScenarioChoiceResolution(
+                    success: false,
+                    eventId: ev.EventId,
+                    choiceId: choiceId ?? string.Empty,
+                    rolledD20: 0,
+                    rollTotal: 0,
+                    dc: 0,
+                    usedAdvantage: false,
+                    message: "Choice not found.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(ev.OneTimeFlag) && HasScenarioFlag(ev.OneTimeFlag))
+            {
+                return new ScenarioChoiceResolution(
+                    success: false,
+                    eventId: ev.EventId,
+                    choiceId: option.Id,
+                    rolledD20: 0,
+                    rollTotal: 0,
+                    dc: option.SkillDc,
+                    usedAdvantage: false,
+                    message: "This event has already been resolved.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(option.RequiredFlag) && !HasScenarioFlag(option.RequiredFlag))
+            {
+                return new ScenarioChoiceResolution(
+                    success: false,
+                    eventId: ev.EventId,
+                    choiceId: option.Id,
+                    rolledD20: 0,
+                    rollTotal: 0,
+                    dc: option.SkillDc,
+                    usedAdvantage: false,
+                    message: $"Requires {option.RequiredFlag}.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(option.ExcludeFlag) && HasScenarioFlag(option.ExcludeFlag))
+            {
+                return new ScenarioChoiceResolution(
+                    success: false,
+                    eventId: ev.EventId,
+                    choiceId: option.Id,
+                    rolledD20: 0,
+                    rollTotal: 0,
+                    dc: option.SkillDc,
+                    usedAdvantage: false,
+                    message: "This option is no longer available.");
+            }
+
+            if (option.GoldCost > 0 && Party.Gold < option.GoldCost)
+            {
+                return new ScenarioChoiceResolution(
+                    success: false,
+                    eventId: ev.EventId,
+                    choiceId: option.Id,
+                    rolledD20: 0,
+                    rollTotal: 0,
+                    dc: option.SkillDc,
+                    usedAdvantage: false,
+                    message: $"Requires {option.GoldCost} gold.");
+            }
+
+            if (option.GoldCost > 0)
+            {
+                Party.Gold -= option.GoldCost;
+            }
+
+            int rolledD20 = 0;
+            int rollTotal = 0;
+            bool usedAdvantage = false;
+            bool success = true;
+
+            if (option.SkillStat != ScenarioSkillStat.None && option.SkillDc > 0)
+            {
+                int bestMod = GetBestPartySkillModifier(option.SkillStat);
+                usedAdvantage = option.RogueAdvantage && HasConsciousScout();
+                RollAdvantageState adv = usedAdvantage ? RollAdvantageState.Advantage : RollAdvantageState.Normal;
+                rolledD20 = RollAdvantageHelper.RollD20WithAdvantage(_roller, adv, out _, out _);
+                rollTotal = rolledD20 + bestMod;
+                success = rollTotal >= option.SkillDc;
+            }
+
+            if (success)
+            {
+                string flagSet = string.Empty;
+                if (!string.IsNullOrWhiteSpace(option.SetFlag))
+                {
+                    SetScenarioFlag(option.SetFlag);
+                    flagSet = option.SetFlag;
+                }
+
+                if (option.GoldDelta != 0)
+                {
+                    Party.Gold = Math.Max(0, Party.Gold + option.GoldDelta);
+                }
+
+                if (option.XpDelta > 0 && Party.Members.Count > 0)
+                {
+                    int perMember = option.XpDelta / Party.Members.Count;
+                    int rem = option.XpDelta % Party.Members.Count;
+                    for (int i = 0; i < Party.Members.Count; i++)
+                    {
+                        int share = perMember + (i < rem ? 1 : 0);
+                        if (share > 0)
+                        {
+                            if (Party.DeferLevelUp)
+                            {
+                                Party.Members[i].AwardXp(share);
+                            }
+                            else
+                            {
+                                Party.Members[i].AddXp(share);
+                            }
+                        }
+                    }
+                }
+
+                if (option.RewardItemId > 0)
+                {
+                    Party.AddItemToStash(option.RewardItemId, 1, isIdentified: true);
+                }
+
+                if (option.FatigueDelta > 0)
+                {
+                    Party.AddPartyFatigue(option.FatigueDelta);
+                }
+                else if (option.FatigueDelta < 0)
+                {
+                    Party.ReducePartyFatigue(-option.FatigueDelta);
+                }
+
+                if (option.HealParty > 0)
+                {
+                    for (int i = 0; i < Party.Members.Count; i++)
+                    {
+                        PartyMemberState m = Party.Members[i];
+                        if (m.IsAlive && m.Hp < m.MaxHp)
+                        {
+                            m.Hp = Math.Min(m.MaxHp, m.Hp + option.HealParty);
+                        }
+                    }
+                }
+
+                string msg = string.IsNullOrWhiteSpace(option.SuccessText)
+                    ? $"{option.Label} succeeded."
+                    : option.SuccessText;
+                return new ScenarioChoiceResolution(
+                    success: true,
+                    eventId: ev.EventId,
+                    choiceId: option.Id,
+                    rolledD20: rolledD20,
+                    rollTotal: rollTotal,
+                    dc: option.SkillDc,
+                    usedAdvantage: usedAdvantage,
+                    message: msg,
+                    goldDelta: option.GoldDelta - option.GoldCost,
+                    xpDelta: option.XpDelta,
+                    rewardItemId: option.RewardItemId,
+                    triggerBattleId: option.TriggerBattleId,
+                    flagSet: flagSet);
+            }
+
+            if (option.DamageOnFail > 0)
+            {
+                for (int i = 0; i < Party.Members.Count; i++)
+                {
+                    PartyMemberState m = Party.Members[i];
+                    if (m.IsAlive)
+                    {
+                        m.Hp = Math.Max(1, m.Hp - option.DamageOnFail);
+                    }
+                }
+            }
+
+            string failMsg = string.IsNullOrWhiteSpace(option.FailureText)
+                ? $"{option.Label} failed (rolled {rollTotal} vs DC {option.SkillDc})."
+                : option.FailureText;
+            return new ScenarioChoiceResolution(
+                success: false,
+                eventId: ev.EventId,
+                choiceId: option.Id,
+                rolledD20: rolledD20,
+                rollTotal: rollTotal,
+                dc: option.SkillDc,
+                usedAdvantage: usedAdvantage,
+                message: failMsg,
+                goldDelta: -option.GoldCost);
+        }
+
+        private int GetBestPartySkillModifier(ScenarioSkillStat stat)
+        {
+            if (stat == ScenarioSkillStat.None || Party.Members.Count == 0)
+            {
+                return 0;
+            }
+
+            int bestStat = int.MinValue;
+            for (int i = 0; i < Party.Members.Count; i++)
+            {
+                PartyMemberState m = Party.Members[i];
+                if (!m.IsAlive ||
+                    m.Conditions.Has(CharConditionId.Helpless) ||
+                    m.Conditions.Has(CharConditionId.TurnedToStone))
+                {
+                    continue;
+                }
+
+                int val = stat switch
+                {
+                    ScenarioSkillStat.Brawn => m.Brawn,
+                    ScenarioSkillStat.Knowledge => m.Knowledge,
+                    ScenarioSkillStat.Judgment => m.Judgment,
+                    ScenarioSkillStat.Agility => m.Agility,
+                    ScenarioSkillStat.Vitality => m.Vitality,
+                    ScenarioSkillStat.Luck => m.Luck,
+                    _ => 10
+                };
+                if (val > bestStat)
+                {
+                    bestStat = val;
+                }
+            }
+
+            if (bestStat == int.MinValue)
+            {
+                return 0;
+            }
+
+            return (int)Math.Floor((bestStat - 10) / 2.0);
         }
 
         private void UpdateFacing(GridCoord from, GridCoord to)

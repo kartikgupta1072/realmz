@@ -4,6 +4,7 @@ using System.Linq;
 using NUnit.Framework;
 using Realmz.Cartography;
 using Realmz.Data;
+using Realmz.EditorTools;
 using Realmz.EditorTools.Cartography;
 using Realmz.Game;
 using Realmz.World;
@@ -1536,7 +1537,19 @@ namespace Realmz.EditorTests
             Assert.That(heroMat.HasProperty("_UnitDepthSculpt"), Is.True, "Cartography_Unit_hero_knight.mat missing _UnitDepthSculpt.");
             Assert.That(heroMat.GetFloat("_UnitDepthSculpt"), Is.GreaterThan(0.5f), "_UnitDepthSculpt must exceed 0.5f.");
             Assert.That(heroMat.HasProperty("_UnitSunRimStrength"), Is.True, "Cartography_Unit_hero_knight.mat missing _UnitSunRimStrength.");
-            Assert.That(heroMat.GetFloat("_UnitSunRimStrength"), Is.GreaterThan(0.4f), "_UnitSunRimStrength must exceed 0.4f.");
+            Assert.That(heroMat.GetFloat("_UnitSunRimStrength"), Is.EqualTo(0f), "_UnitSunRimStrength must be 0f.");
+
+            string materialsDir = Path.GetFullPath(Path.Combine(Application.dataPath, "Art", "Cartography", "Materials"));
+            string[] unitMats = Directory.GetFiles(materialsDir, "Cartography_Unit_*.mat", SearchOption.TopDirectoryOnly);
+            Assert.That(unitMats.Length, Is.GreaterThan(0), "Expected Cartography_Unit_*.mat files.");
+            for (int i = 0; i < unitMats.Length; i++)
+            {
+                string rel = "Assets" + unitMats[i].Substring(Application.dataPath.Length).Replace('\\', '/');
+                Material unitMat = AssetDatabase.LoadAssetAtPath<Material>(rel);
+                Assert.That(unitMat, Is.Not.Null, $"Failed to load unit material: {rel}");
+                Assert.That(unitMat.HasProperty("_UnitSunRimStrength"), Is.True, $"{rel} missing _UnitSunRimStrength.");
+                Assert.That(unitMat.GetFloat("_UnitSunRimStrength"), Is.EqualTo(0f), $"{rel} must have _UnitSunRimStrength == 0f.");
+            }
 
             GameObject unitGo = new GameObject("TempM110UnitView");
             try
@@ -1615,6 +1628,111 @@ namespace Realmz.EditorTests
                 Object.DestroyImmediate(root);
                 Object.DestroyImmediate(tempProfile);
             }
+        }
+
+        [Test]
+        public void M117_RealmzFeelConfig_And_PerfSoakSummary_ContractsHold()
+        {
+            RealmzFeelConfig defaults = RealmzFeelConfig.CreateRuntimeDefault();
+            try
+            {
+                Assert.That(defaults, Is.Not.Null);
+                Assert.That(defaults.exploreStepDurationSeconds, Is.EqualTo(0.085f).Within(1e-5f));
+                Assert.That(defaults.campSemicircleRadius, Is.EqualTo(1.15f).Within(1e-5f));
+                Assert.That(defaults.GetSpeedDelay(0), Is.EqualTo(0.42f).Within(1e-5f));
+                Assert.That(defaults.GetSpeedDelay(1), Is.EqualTo(0.18f).Within(1e-5f));
+                Assert.That(defaults.GetSpeedDelay(2), Is.EqualTo(0f).Within(1e-5f));
+                Assert.That(defaults.GetCombatMoveDuration(0), Is.EqualTo(0.25f).Within(1e-5f));
+                Assert.That(defaults.GetCombatMoveDuration(1), Is.EqualTo(0.125f).Within(1e-5f));
+                Assert.That(defaults.GetCombatMoveDuration(2), Is.EqualTo(0f).Within(1e-5f));
+                Assert.That(defaults.GetCombatAttackDuration(0), Is.EqualTo(0.38f).Within(1e-5f));
+                Assert.That(defaults.GetCombatAttackDuration(1), Is.EqualTo(0.19f).Within(1e-5f));
+                Assert.That(defaults.GetCombatAttackDuration(2), Is.EqualTo(0f).Within(1e-5f));
+                Assert.That(defaults.enemyIntentFlashSeconds, Is.EqualTo(0.30f).Within(1e-5f));
+                Assert.That(defaults.fieldOfView, Is.EqualTo(34f).Within(1e-5f));
+                Assert.That(defaults.explorePitchDegrees, Is.EqualTo(48f).Within(1e-5f));
+                Assert.That(defaults.tacticalPitchDegrees, Is.EqualTo(64f).Within(1e-5f));
+                Assert.That(defaults.pitchBlendDuration, Is.EqualTo(0.32f).Within(1e-5f));
+                Assert.That(defaults.exploreDistance, Is.EqualTo(10.5f).Within(1e-5f));
+                Assert.That(defaults.combatDistance, Is.EqualTo(12.5f).Within(1e-5f));
+                Assert.That(defaults.followSmoothTime, Is.EqualTo(0.18f).Within(1e-5f));
+                Assert.That(defaults.zoomSmoothSpeed, Is.EqualTo(9f).Within(1e-5f));
+                Assert.That(defaults.panSmoothSpeed, Is.EqualTo(12f).Within(1e-5f));
+                Assert.That(defaults.scrollZoomStep, Is.EqualTo(1.6f).Within(1e-5f));
+                Assert.That(defaults.keyPanSpeed, Is.EqualTo(4.2f).Within(1e-5f));
+                Assert.That(defaults.mouseDragPanSpeed, Is.EqualTo(0.016f).Within(1e-5f));
+                Assert.That(defaults.musicCrossfadeSeconds, Is.EqualTo(1.5f).Within(1e-5f));
+                Assert.That(defaults.atmosphereTransitionSeconds, Is.EqualTo(1.05f).Within(1e-5f));
+            }
+            finally
+            {
+                Object.DestroyImmediate(defaults);
+            }
+
+            GameObject camHost = new GameObject("TempFeelCameraRig");
+            RealmzFeelConfig customConfig = RealmzFeelConfig.CreateRuntimeDefault();
+            try
+            {
+                Camera cam = camHost.AddComponent<Camera>();
+                BywaterCameraRig rig = camHost.AddComponent<BywaterCameraRig>();
+                customConfig.fieldOfView = 40f;
+                customConfig.explorePitchDegrees = 52f;
+                customConfig.tacticalPitchDegrees = 68f;
+                customConfig.pitchBlendDuration = 0.45f;
+                customConfig.keyPanSpeed = 6.5f;
+                customConfig.exploreDistance = 11.2f;
+                customConfig.combatDistance = 14.0f;
+
+                Assert.DoesNotThrow(() => rig.ApplyFeelConfig(null));
+                rig.ApplyFeelConfig(customConfig);
+
+                Assert.That(cam.fieldOfView, Is.EqualTo(40f).Within(1e-3f));
+                Assert.That(rig.KeyPanSpeed, Is.EqualTo(6.5f).Within(1e-3f));
+                Assert.That(rig.CurrentPitchDegrees, Is.EqualTo(52f).Within(1e-3f));
+                Assert.That(rig.TargetDistance, Is.EqualTo(11.2f).Within(1e-3f));
+
+                rig.SetTacticalPitch(true, immediate: true);
+                Assert.That(rig.CurrentPitchDegrees, Is.EqualTo(68f).Within(1e-3f));
+            }
+            finally
+            {
+                Object.DestroyImmediate(customConfig);
+                Object.DestroyImmediate(camHost);
+            }
+
+            RealmzFeelConfig asset = RealmzM1BuildMenu.EnsureFeelConfigAsset();
+            Assert.That(asset, Is.Not.Null);
+            Assert.That(AssetDatabase.LoadAssetAtPath<RealmzFeelConfig>(RealmzM1BuildMenu.FeelConfigAssetPath), Is.Not.Null);
+            Assert.That(Resources.Load<RealmzFeelConfig>("RealmzFeelConfig"), Is.Not.Null);
+
+            float[] frames = { 8f, 10f, 10f, 12f, 12f, 14f, 16f, 18f, 20f, 40f };
+            long[] draws = { 100L, 120L, 110L, 130L };
+            long[] batches = { 80L, 90L, 85L, 105L };
+            PerfSoakSummary summary = BywaterPerfSoakDriver.ComputeSummaryFromSamples(
+                10f,
+                frames,
+                draws,
+                batches,
+                256L * 1024L * 1024L,
+                272L * 1024L * 1024L,
+                new[] { "--no-dof", "--no-shadows" });
+
+            Assert.That(summary, Is.Not.Null);
+            Assert.That(summary.durationSeconds, Is.EqualTo(10f).Within(1e-4f));
+            Assert.That(summary.frameCount, Is.EqualTo(10));
+            Assert.That(summary.avgFps, Is.EqualTo(1000f / 16f).Within(0.05f));
+            Assert.That(summary.minFps, Is.EqualTo(25f).Within(0.05f));
+            Assert.That(summary.p50FrameMs, Is.LessThanOrEqualTo(summary.p95FrameMs));
+            Assert.That(summary.p95FrameMs, Is.LessThanOrEqualTo(summary.p99FrameMs));
+            Assert.That(summary.p99FrameMs, Is.LessThanOrEqualTo(40f + 1e-4f));
+            Assert.That(summary.avgDrawCalls, Is.EqualTo(115f).Within(0.05f));
+            Assert.That(summary.maxDrawCalls, Is.EqualTo(130L));
+            Assert.That(summary.avgBatches, Is.EqualTo(90f).Within(0.05f));
+            Assert.That(summary.maxBatches, Is.EqualTo(105L));
+            Assert.That(summary.startMemoryMB, Is.EqualTo(256f).Within(0.05f));
+            Assert.That(summary.endMemoryMB, Is.EqualTo(272f).Within(0.05f));
+            Assert.That(summary.memoryDeltaMB, Is.EqualTo(16f).Within(0.05f));
+            Assert.That(summary.activeFlags, Is.EqualTo(new[] { "--no-dof", "--no-shadows" }));
         }
     }
 }

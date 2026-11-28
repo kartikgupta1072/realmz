@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using Realmz.Data;
 using Realmz.Game;
 using UnityEditor;
 using UnityEditor.Build.Reporting;
@@ -13,10 +14,33 @@ namespace Realmz.EditorTools
     public static class RealmzM1BuildMenu
     {
         public const string DefaultWindowsBuildExe = @"C:\Users\karti\realmz\remaster\builds\Realmz_M1\Realmz.exe";
+        public const string FeelConfigAssetPath = "Assets/Resources/RealmzFeelConfig.asset";
+
+        [MenuItem("Realmz/M1/Create or Refresh Feel Config")]
+        public static RealmzFeelConfig EnsureFeelConfigAsset()
+        {
+            if (!AssetDatabase.IsValidFolder("Assets/Resources"))
+            {
+                AssetDatabase.CreateFolder("Assets", "Resources");
+            }
+
+            RealmzFeelConfig config = AssetDatabase.LoadAssetAtPath<RealmzFeelConfig>(FeelConfigAssetPath);
+            if (config == null)
+            {
+                config = RealmzFeelConfig.CreateRuntimeDefault();
+                AssetDatabase.CreateAsset(config, FeelConfigAssetPath);
+            }
+
+            EditorUtility.SetDirty(config);
+            AssetDatabase.SaveAssets();
+            return config;
+        }
 
         [MenuItem("Realmz/M1/Build Windows Standalone (x64)")]
         public static string BuildWindowsStandalone()
         {
+            EnsureFeelConfigAsset();
+
             // Ship the committed scene that the PlayMode suite tests. Regenerating it here would
             // reshuffle fileIDs and could ship a scene that differs from the tested one.
             // After changing M1BywaterSceneBuilder, run Realmz/M1/Build City of Bywater Scene and commit the scene.

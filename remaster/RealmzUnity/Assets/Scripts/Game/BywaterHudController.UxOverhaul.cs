@@ -221,6 +221,66 @@ namespace Realmz.Game
         private GameObject _modalPopTarget;
         private const float LootTileChromePpuMultiplier = BywaterUiHelpers.ChromePpuMultiplier * 1.45f;
 
+        // Story, Rumor & Rogue Trap/Lock Scenario Event Modal
+        private sealed class ScenarioChoiceBtnRefs
+        {
+            public GameObject Root;
+            public Button Button;
+            public Image Background;
+            public TextMeshProUGUI LabelText;
+            public GameObject DcBadgeRoot;
+            public Image DcBadgeBg;
+            public TextMeshProUGUI DcBadgeText;
+            public GameObject AdvBadgeRoot;
+            public TextMeshProUGUI AdvBadgeText;
+            public string BoundChoiceId;
+        }
+
+        private GameObject _scenarioEventModalRoot;
+        private TextMeshProUGUI _scenarioEventTitleText;
+        private GameObject _scenarioEventKindBadgeRoot;
+        private Image _scenarioEventKindBadgeBg;
+        private TextMeshProUGUI _scenarioEventKindBadgeText;
+        private TextMeshProUGUI _scenarioEventDescText;
+        private readonly List<ScenarioChoiceBtnRefs> _scenarioChoiceButtons = new List<ScenarioChoiceBtnRefs>(5);
+        private GameObject _scenarioOutcomeWellRoot;
+        private TextMeshProUGUI _scenarioRollText;
+        private TextMeshProUGUI _scenarioOutcomeText;
+        private Button _scenarioContinueBtn;
+        private TextMeshProUGUI _scenarioContinueBtnLabel;
+        private ScenarioEventNode _activeScenarioEvent;
+        private ExplorationSession _activeScenarioSession;
+        private Action<string> _onScenarioChoiceSelected;
+        private Action _onScenarioEventClosed;
+
+        // Quest Journal Modal State
+        private sealed class BountyRowRefs
+        {
+            public GameObject Root;
+            public TextMeshProUGUI TitleText;
+            public TextMeshProUGUI ProgressDescText;
+            public TextMeshProUGUI RewardText;
+            public Button ActionButton;
+            public TextMeshProUGUI ActionBtnLabel;
+            public string BoundQuestId;
+        }
+
+        private GameObject _questJournalModalRoot;
+        private ExplorationSession _cachedJournalSession;
+        private TextMeshProUGUI _journalStoryTitleText;
+        private GameObject _journalStoryStatusBadgeRoot;
+        private TextMeshProUGUI _journalStoryStatusText;
+        private TextMeshProUGUI _journalStoryDescText;
+        private TextMeshProUGUI _journalStoryLeadText;
+        private TextMeshProUGUI _journalStoryRewardText;
+        private Button _journalStoryAcceptBtn;
+        private Button _journalStoryTurnInBtn;
+        private TextMeshProUGUI _journalStoryActionHintText;
+        private readonly List<BountyRowRefs> _journalBountyRows = new List<BountyRowRefs>(4);
+
+        public bool IsScenarioEventModalOpen => _scenarioEventModalRoot != null && _scenarioEventModalRoot.activeSelf;
+        public bool IsQuestJournalOpen => _questJournalModalRoot != null && _questJournalModalRoot.activeSelf;
+
         private struct VictoryHeroAnimEntry
         {
             public VictoryHeroCardRefs Card;
@@ -3191,6 +3251,1121 @@ namespace Realmz.Game
                 {
                     OpenLevelUpModal(i);
                     return;
+                }
+            }
+        }
+
+        private void BuildScenarioEventModal(Transform parent)
+        {
+            RectTransform modal = BywaterUiHelpers.CreatePanel(
+                parent,
+                "ScenarioEventModal",
+                BywaterUiHelpers.PanelDarkBg,
+                withBrassOutline: true,
+                outlinePx: 2.2f);
+            modal.anchorMin = new Vector2(0.5f, 0.5f);
+            modal.anchorMax = new Vector2(0.5f, 0.5f);
+            modal.pivot = new Vector2(0.5f, 0.5f);
+            modal.anchoredPosition = Vector2.zero;
+            modal.sizeDelta = new Vector2(820f, 580f);
+            _scenarioEventModalRoot = modal.gameObject;
+
+            VerticalLayoutGroup vlg = modal.gameObject.AddComponent<VerticalLayoutGroup>();
+            vlg.padding = new RectOffset(22, 22, 16, 16);
+            vlg.spacing = 10f;
+            vlg.childControlWidth = true;
+            vlg.childControlHeight = true;
+            vlg.childForceExpandWidth = true;
+            vlg.childForceExpandHeight = false;
+
+            // 1. Header row (BlackChancery DisplayFont title + Kind badge)
+            GameObject headerRow = new GameObject("ScenarioEventHeader", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            headerRow.transform.SetParent(modal, false);
+            headerRow.AddComponent<LayoutElement>().preferredHeight = 42f;
+            HorizontalLayoutGroup hdrHlg = headerRow.GetComponent<HorizontalLayoutGroup>();
+            hdrHlg.spacing = 10f;
+            hdrHlg.childControlWidth = true;
+            hdrHlg.childControlHeight = true;
+            hdrHlg.childForceExpandWidth = false;
+            hdrHlg.childAlignment = TextAnchor.MiddleLeft;
+
+            _scenarioEventTitleText = BywaterUiHelpers.CreateDisplayLabel(
+                headerRow.transform,
+                "ScenarioEventTitle",
+                "Bywater Event",
+                _font,
+                24f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Bold,
+                wrap: false);
+            _scenarioEventTitleText.enableAutoSizing = true;
+            _scenarioEventTitleText.fontSizeMin = 17f;
+            _scenarioEventTitleText.fontSizeMax = 24f;
+            _scenarioEventTitleText.overflowMode = TextOverflowModes.Truncate;
+            _scenarioEventTitleText.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+            RectTransform kindBadgeRt = BywaterUiHelpers.CreatePanel(
+                headerRow.transform,
+                "ScenarioEventKindBadge",
+                new Color(0.22f, 0.16f, 0.05f, 0.96f),
+                withBrassOutline: true,
+                outlinePx: 1.2f);
+            _scenarioEventKindBadgeRoot = kindBadgeRt.gameObject;
+            _scenarioEventKindBadgeBg = kindBadgeRt.GetComponent<Image>();
+            LayoutElement kindLe = kindBadgeRt.gameObject.AddComponent<LayoutElement>();
+            kindLe.preferredWidth = 172f;
+            kindLe.minWidth = 172f;
+            kindLe.preferredHeight = 32f;
+
+            _scenarioEventKindBadgeText = BywaterUiHelpers.CreateLabel(
+                kindBadgeRt,
+                "ScenarioEventKindText",
+                "STORY EVENT",
+                _font,
+                15f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.Center,
+                FontStyles.Bold,
+                wrap: false);
+            _scenarioEventKindBadgeText.enableAutoSizing = true;
+            _scenarioEventKindBadgeText.fontSizeMin = 12f;
+            _scenarioEventKindBadgeText.fontSizeMax = 15f;
+            _scenarioEventKindBadgeText.overflowMode = TextOverflowModes.Truncate;
+            BywaterUiHelpers.AddTextDropShadow(_scenarioEventKindBadgeText);
+            _scenarioEventKindBadgeText.rectTransform.anchorMin = Vector2.zero;
+            _scenarioEventKindBadgeText.rectTransform.anchorMax = Vector2.one;
+            _scenarioEventKindBadgeText.rectTransform.offsetMin = new Vector2(6f, 2f);
+            _scenarioEventKindBadgeText.rectTransform.offsetMax = new Vector2(-6f, -2f);
+
+            BywaterUiHelpers.CreateHeaderDivider(modal, "ScenarioEventRule");
+
+            // 2. Narrative description stone well
+            RectTransform descWell = BywaterUiHelpers.CreatePanel(
+                modal,
+                "ScenarioEventDescWell",
+                BywaterUiHelpers.CardBg,
+                withBrassOutline: true,
+                outlinePx: 1.2f);
+            Image descWellImg = descWell.GetComponent<Image>();
+            if (BywaterUiHelpers.HasChromeSprites && BywaterUiHelpers.StoneWellSprite != null && descWellImg != null)
+            {
+                descWellImg.sprite = BywaterUiHelpers.StoneWellSprite;
+                descWellImg.type = Image.Type.Sliced;
+                descWellImg.pixelsPerUnitMultiplier = BywaterUiHelpers.ChromePpuMultiplier * 1.4f;
+                descWellImg.color = Color.white;
+            }
+            descWell.gameObject.AddComponent<LayoutElement>().preferredHeight = 104f;
+
+            _scenarioEventDescText = BywaterUiHelpers.CreateLabel(
+                descWell,
+                "ScenarioEventDescription",
+                string.Empty,
+                _font,
+                15.5f,
+                BywaterUiHelpers.ParchmentText,
+                TextAlignmentOptions.TopLeft,
+                FontStyles.Normal,
+                wrap: true);
+            _scenarioEventDescText.enableAutoSizing = true;
+            _scenarioEventDescText.fontSizeMin = 12.5f;
+            _scenarioEventDescText.fontSizeMax = 15.5f;
+            _scenarioEventDescText.overflowMode = TextOverflowModes.Truncate;
+            BywaterUiHelpers.AddTextDropShadow(_scenarioEventDescText);
+            _scenarioEventDescText.rectTransform.anchorMin = Vector2.zero;
+            _scenarioEventDescText.rectTransform.anchorMax = Vector2.one;
+            _scenarioEventDescText.rectTransform.offsetMin = new Vector2(14f, 10f);
+            _scenarioEventDescText.rectTransform.offsetMax = new Vector2(-14f, -10f);
+
+            // 3. Dynamic Choice List (up to 5 pooled choice rows)
+            GameObject choiceListGo = new GameObject("ScenarioChoiceList", typeof(RectTransform), typeof(VerticalLayoutGroup));
+            choiceListGo.transform.SetParent(modal, false);
+            LayoutElement listLe = choiceListGo.AddComponent<LayoutElement>();
+            listLe.flexibleHeight = 1f;
+            listLe.minHeight = 200f;
+
+            VerticalLayoutGroup cVlg = choiceListGo.GetComponent<VerticalLayoutGroup>();
+            cVlg.spacing = 7f;
+            cVlg.childControlWidth = true;
+            cVlg.childControlHeight = true;
+            cVlg.childForceExpandWidth = true;
+            cVlg.childForceExpandHeight = false;
+
+            _scenarioChoiceButtons.Clear();
+            for (int i = 0; i < 5; i++)
+            {
+                RectTransform rowRt = BywaterUiHelpers.CreatePanel(
+                    choiceListGo.transform,
+                    $"ScenarioChoiceBtn_{i}",
+                    BywaterUiHelpers.ButtonBg,
+                    withBrassOutline: true,
+                    outlinePx: 1.3f);
+                rowRt.gameObject.AddComponent<LayoutElement>().preferredHeight = 46f;
+
+                Image bg = rowRt.GetComponent<Image>();
+                BywaterUiHelpers.ApplySurfaceState(bg, false, isButton: true);
+                Button btn = rowRt.gameObject.AddComponent<Button>();
+                btn.targetGraphic = bg;
+                ColorBlock colors = btn.colors;
+                colors.normalColor = Color.white;
+                colors.highlightedColor = new Color(1.14f, 1.08f, 0.94f, 1f);
+                colors.pressedColor = new Color(0.84f, 0.78f, 0.68f, 1f);
+                colors.disabledColor = new Color(0.55f, 0.55f, 0.58f, 0.62f);
+                colors.colorMultiplier = BywaterUiHelpers.ChromePpuMultiplier;
+                btn.colors = colors;
+
+                HorizontalLayoutGroup rHlg = rowRt.gameObject.AddComponent<HorizontalLayoutGroup>();
+                rHlg.padding = new RectOffset(12, 10, 4, 4);
+                rHlg.spacing = 8f;
+                rHlg.childControlWidth = true;
+                rHlg.childControlHeight = true;
+                rHlg.childForceExpandWidth = false;
+                rHlg.childAlignment = TextAnchor.MiddleLeft;
+
+                TextMeshProUGUI choiceLbl = BywaterUiHelpers.CreateLabel(
+                    rowRt,
+                    "ChoiceLabel",
+                    string.Empty,
+                    _font,
+                    15f,
+                    BywaterUiHelpers.ParchmentText,
+                    TextAlignmentOptions.MidlineLeft,
+                    FontStyles.Bold,
+                    wrap: false);
+                choiceLbl.enableAutoSizing = true;
+                choiceLbl.fontSizeMin = 12f;
+                choiceLbl.fontSizeMax = 15f;
+                choiceLbl.overflowMode = TextOverflowModes.Truncate;
+                BywaterUiHelpers.AddTextDropShadow(choiceLbl);
+                choiceLbl.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+                RectTransform advRt = BywaterUiHelpers.CreatePanel(
+                    rowRt,
+                    "AdvBadge",
+                    new Color(0.06f, 0.24f, 0.12f, 0.96f),
+                    withBrassOutline: true,
+                    outlinePx: 1.1f);
+                BywaterUiHelpers.SetBorderColor(advRt, BywaterUiHelpers.SuccessGreen);
+                LayoutElement advLe = advRt.gameObject.AddComponent<LayoutElement>();
+                advLe.preferredWidth = 58f;
+                advLe.preferredHeight = 28f;
+                TextMeshProUGUI advTxt = BywaterUiHelpers.CreateLabel(
+                    advRt,
+                    "AdvText",
+                    "ADV",
+                    _font,
+                    15f,
+                    BywaterUiHelpers.SuccessGreen,
+                    TextAlignmentOptions.Center,
+                    FontStyles.Bold,
+                    wrap: false);
+                advTxt.rectTransform.anchorMin = Vector2.zero;
+                advTxt.rectTransform.anchorMax = Vector2.one;
+                advTxt.rectTransform.offsetMin = Vector2.zero;
+                advTxt.rectTransform.offsetMax = Vector2.zero;
+
+                RectTransform dcRt = BywaterUiHelpers.CreatePanel(
+                    rowRt,
+                    "DcBadge",
+                    new Color(0.24f, 0.17f, 0.04f, 0.96f),
+                    withBrassOutline: true,
+                    outlinePx: 1.1f);
+                BywaterUiHelpers.SetBorderColor(dcRt, BywaterUiHelpers.BrassHighlight);
+                LayoutElement dcLe = dcRt.gameObject.AddComponent<LayoutElement>();
+                dcLe.preferredWidth = 82f;
+                dcLe.preferredHeight = 28f;
+                TextMeshProUGUI dcTxt = BywaterUiHelpers.CreateLabel(
+                    dcRt,
+                    "DcText",
+                    "DC 12",
+                    _font,
+                    15f,
+                    BywaterUiHelpers.BrassHighlight,
+                    TextAlignmentOptions.Center,
+                    FontStyles.Bold,
+                    wrap: false);
+                dcTxt.enableAutoSizing = true;
+                dcTxt.fontSizeMin = 11.5f;
+                dcTxt.fontSizeMax = 15f;
+                dcTxt.overflowMode = TextOverflowModes.Truncate;
+                dcTxt.rectTransform.anchorMin = Vector2.zero;
+                dcTxt.rectTransform.anchorMax = Vector2.one;
+                dcTxt.rectTransform.offsetMin = new Vector2(3f, 0f);
+                dcTxt.rectTransform.offsetMax = new Vector2(-3f, 0f);
+
+                ScenarioChoiceBtnRefs cRef = new ScenarioChoiceBtnRefs
+                {
+                    Root = rowRt.gameObject,
+                    Button = btn,
+                    Background = bg,
+                    LabelText = choiceLbl,
+                    DcBadgeRoot = dcRt.gameObject,
+                    DcBadgeBg = dcRt.GetComponent<Image>(),
+                    DcBadgeText = dcTxt,
+                    AdvBadgeRoot = advRt.gameObject,
+                    AdvBadgeText = advTxt
+                };
+                btn.onClick.AddListener(() =>
+                {
+                    if (!string.IsNullOrEmpty(cRef.BoundChoiceId))
+                    {
+                        _onScenarioChoiceSelected?.Invoke(cRef.BoundChoiceId);
+                    }
+                });
+
+                rowRt.gameObject.SetActive(false);
+                _scenarioChoiceButtons.Add(cRef);
+            }
+
+            // 4. Live d20 Roll + Outcome feedback panel
+            RectTransform outcomeWell = BywaterUiHelpers.CreatePanel(
+                modal,
+                "ScenarioEventOutcomeWell",
+                new Color(0.055f, 0.075f, 0.125f, 0.96f),
+                withBrassOutline: true,
+                outlinePx: 1.2f);
+            _scenarioOutcomeWellRoot = outcomeWell.gameObject;
+            outcomeWell.gameObject.AddComponent<LayoutElement>().preferredHeight = 96f;
+
+            VerticalLayoutGroup oVlg = outcomeWell.gameObject.AddComponent<VerticalLayoutGroup>();
+            oVlg.padding = new RectOffset(14, 14, 8, 8);
+            oVlg.spacing = 4f;
+            oVlg.childControlWidth = true;
+            oVlg.childControlHeight = true;
+            oVlg.childForceExpandHeight = false;
+
+            _scenarioRollText = BywaterUiHelpers.CreateLabel(
+                outcomeWell,
+                "ScenarioEventRollText",
+                "Choose an approach above.",
+                _font,
+                15f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Bold,
+                wrap: false);
+            _scenarioRollText.enableAutoSizing = true;
+            _scenarioRollText.fontSizeMin = 12f;
+            _scenarioRollText.fontSizeMax = 15f;
+            _scenarioRollText.overflowMode = TextOverflowModes.Truncate;
+            _scenarioRollText.gameObject.AddComponent<LayoutElement>().preferredHeight = 24f;
+
+            _scenarioOutcomeText = BywaterUiHelpers.CreateLabel(
+                outcomeWell,
+                "ScenarioEventOutcomeText",
+                string.Empty,
+                _font,
+                15f,
+                BywaterUiHelpers.ParchmentText,
+                TextAlignmentOptions.TopLeft,
+                FontStyles.Normal,
+                wrap: true);
+            _scenarioOutcomeText.enableAutoSizing = true;
+            _scenarioOutcomeText.fontSizeMin = 12f;
+            _scenarioOutcomeText.fontSizeMax = 15f;
+            _scenarioOutcomeText.overflowMode = TextOverflowModes.Truncate;
+            _scenarioOutcomeText.gameObject.AddComponent<LayoutElement>().flexibleHeight = 1f;
+
+            // 5. Footer row
+            GameObject footerRow = new GameObject("ScenarioEventFooter", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            footerRow.transform.SetParent(modal, false);
+            footerRow.AddComponent<LayoutElement>().preferredHeight = 46f;
+            HorizontalLayoutGroup fHlg = footerRow.GetComponent<HorizontalLayoutGroup>();
+            fHlg.spacing = 12f;
+            fHlg.childControlWidth = true;
+            fHlg.childControlHeight = true;
+            fHlg.childForceExpandWidth = false;
+
+            GameObject spacer = new GameObject("Spacer", typeof(RectTransform));
+            spacer.transform.SetParent(footerRow.transform, false);
+            spacer.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+            _scenarioContinueBtn = BywaterUiHelpers.CreateButton(
+                footerRow.transform,
+                "ScenarioEventCloseBtn",
+                "Continue [Esc]",
+                _font,
+                HideScenarioEventModal,
+                15.5f);
+            _scenarioContinueBtnLabel = _scenarioContinueBtn.GetComponentInChildren<TextMeshProUGUI>(true);
+            if (_scenarioContinueBtnLabel != null)
+            {
+                _scenarioContinueBtnLabel.overflowMode = TextOverflowModes.Truncate;
+            }
+            _scenarioContinueBtn.gameObject.AddComponent<LayoutElement>().preferredWidth = 190f;
+
+            _scenarioEventModalRoot.SetActive(false);
+        }
+
+        public void ShowScenarioEventModal(
+            ScenarioEventNode ev,
+            ExplorationSession session,
+            Action<string> onChoiceSelected,
+            Action onClosed)
+        {
+            if (!_uiBuilt || _scenarioEventModalRoot == null || ev == null || session == null)
+            {
+                return;
+            }
+
+            if (_partyDrawerRoot != null) _partyDrawerRoot.SetActive(false);
+            if (_shopModalRoot != null) _shopModalRoot.SetActive(false);
+            if (_templeModalRoot != null) _templeModalRoot.SetActive(false);
+            if (_settingsModalRoot != null) _settingsModalRoot.SetActive(false);
+            if (_quickResolveModalRoot != null) _quickResolveModalRoot.SetActive(false);
+            if (_encounterInterceptModalRoot != null) _encounterInterceptModalRoot.SetActive(false);
+            if (_levelUpModalRoot != null) _levelUpModalRoot.SetActive(false);
+            if (_questJournalModalRoot != null) _questJournalModalRoot.SetActive(false);
+
+            _activeScenarioEvent = ev;
+            _activeScenarioSession = session;
+            _onScenarioChoiceSelected = onChoiceSelected;
+            _onScenarioEventClosed = onClosed;
+
+            _scenarioEventTitleText.text = ev.Title;
+            _scenarioEventDescText.text = ev.Description;
+
+            string kindLabel = ev.Kind switch
+            {
+                ScenarioEventKind.TownRumor => "TOWN RUMOR",
+                ScenarioEventKind.TrapChest => "TRAP CHEST",
+                ScenarioEventKind.LockedDoor => "LOCKED DOOR",
+                ScenarioEventKind.SecretDiscovery => "SECRET ALCOVE",
+                ScenarioEventKind.BossEncounter => "BOSS SANCTUM",
+                _ => "STORY EVENT"
+            };
+            Color kindAccent = ev.Kind switch
+            {
+                ScenarioEventKind.TrapChest => BywaterUiHelpers.DangerRed,
+                ScenarioEventKind.BossEncounter => BywaterUiHelpers.DangerRed,
+                ScenarioEventKind.LockedDoor => BywaterUiHelpers.BrassHighlight,
+                ScenarioEventKind.SecretDiscovery => BywaterUiHelpers.InfoCyan,
+                _ => BywaterUiHelpers.BrassHighlight
+            };
+            _scenarioEventKindBadgeText.text = kindLabel;
+            _scenarioEventKindBadgeText.color = kindAccent;
+            BywaterUiHelpers.SetBorderColor(_scenarioEventKindBadgeRoot.transform, kindAccent);
+            BywaterUiHelpers.SetBorderColor(_scenarioEventModalRoot.transform, kindAccent);
+
+            RefreshScenarioEventChoiceButtons();
+
+            _scenarioRollText.text = "Select an option below to resolve.";
+            _scenarioRollText.color = BywaterUiHelpers.BrassHighlight;
+            _scenarioOutcomeText.text = $"Party Gold: {session.Party.Gold}g";
+            _scenarioOutcomeText.color = BywaterUiHelpers.MutedSlate;
+            if (_scenarioContinueBtnLabel != null)
+            {
+                _scenarioContinueBtnLabel.text = "Close [Esc]";
+            }
+
+            _scenarioEventModalRoot.SetActive(true);
+            _scenarioEventModalRoot.transform.SetAsLastSibling();
+            PlayModalPopIn(_scenarioEventModalRoot, 0.92f, 0.15f);
+            SyncModalScrim();
+        }
+
+        public void ShowScenarioEventResult(ScenarioChoiceResolution res, bool keepOpen)
+        {
+            if (!_uiBuilt || _scenarioEventModalRoot == null || res == null)
+            {
+                return;
+            }
+
+            if (res.Dc > 0 && res.RolledD20 > 0)
+            {
+                string advSuffix = res.UsedAdvantage ? " [ADV]" : string.Empty;
+                string verdict = res.Success ? "SUCCESS!" : "FAILED";
+                _scenarioRollText.text = $"d20 ({res.RolledD20}) -> Total {res.RollTotal} vs DC {res.Dc}{advSuffix} - {verdict}";
+                _scenarioRollText.color = res.Success ? BywaterUiHelpers.SuccessGreen : BywaterUiHelpers.DangerRed;
+            }
+            else
+            {
+                _scenarioRollText.text = res.Success ? "Resolved" : "Blocked";
+                _scenarioRollText.color = res.Success ? BywaterUiHelpers.SuccessGreen : BywaterUiHelpers.DangerRed;
+            }
+
+            List<string> rewardNotes = new List<string>(3);
+            if (res.GoldDelta > 0) rewardNotes.Add($"+{res.GoldDelta}g");
+            else if (res.GoldDelta < 0) rewardNotes.Add($"{res.GoldDelta}g");
+            if (res.XpDelta > 0) rewardNotes.Add($"+{res.XpDelta} XP");
+            if (res.RewardItemId > 0) rewardNotes.Add("Item Added to Stash");
+            string rewardLine = rewardNotes.Count > 0 ? $"  [{string.Join(" | ", rewardNotes)}]" : string.Empty;
+
+            _scenarioOutcomeText.text = res.Message + rewardLine;
+            _scenarioOutcomeText.color = res.Success ? BywaterUiHelpers.ParchmentText : BywaterUiHelpers.DangerRed;
+
+            if (!keepOpen)
+            {
+                HideScenarioEventModal();
+                return;
+            }
+
+            RefreshScenarioEventChoiceButtons();
+            if (_scenarioContinueBtnLabel != null)
+            {
+                _scenarioContinueBtnLabel.text = "Continue [Esc]";
+            }
+        }
+
+        public void HideScenarioEventModal()
+        {
+            ResetModalPopIn(_scenarioEventModalRoot);
+            bool wasOpen = _scenarioEventModalRoot != null && _scenarioEventModalRoot.activeSelf;
+            if (_scenarioEventModalRoot != null)
+            {
+                _scenarioEventModalRoot.SetActive(false);
+            }
+
+            Action closedCb = _onScenarioEventClosed;
+            _onScenarioEventClosed = null;
+            _onScenarioChoiceSelected = null;
+            _activeScenarioEvent = null;
+            _activeScenarioSession = null;
+
+            SyncModalScrim();
+            if (wasOpen)
+            {
+                closedCb?.Invoke();
+            }
+        }
+
+        private void RefreshScenarioEventChoiceButtons()
+        {
+            if (_activeScenarioEvent == null || _activeScenarioSession == null)
+            {
+                return;
+            }
+
+            bool eventDone = !string.IsNullOrWhiteSpace(_activeScenarioEvent.OneTimeFlag) &&
+                             _activeScenarioSession.HasScenarioFlag(_activeScenarioEvent.OneTimeFlag);
+            bool hasScout = _activeScenarioSession.HasConsciousScout();
+
+            for (int i = 0; i < _scenarioChoiceButtons.Count; i++)
+            {
+                ScenarioChoiceBtnRefs btnRef = _scenarioChoiceButtons[i];
+                if (i >= _activeScenarioEvent.Choices.Count)
+                {
+                    btnRef.Root.SetActive(false);
+                    continue;
+                }
+
+                ScenarioChoiceOption opt = _activeScenarioEvent.Choices[i];
+                bool missingReq = !string.IsNullOrWhiteSpace(opt.RequiredFlag) &&
+                                  !_activeScenarioSession.HasScenarioFlag(opt.RequiredFlag);
+                bool excluded = !string.IsNullOrWhiteSpace(opt.ExcludeFlag) &&
+                                _activeScenarioSession.HasScenarioFlag(opt.ExcludeFlag);
+                bool cantAfford = opt.GoldCost > 0 && _activeScenarioSession.Party.Gold < opt.GoldCost;
+                bool interactable = !eventDone && !missingReq && !excluded && !cantAfford;
+
+                btnRef.BoundChoiceId = opt.Id;
+                btnRef.LabelText.text = opt.Label;
+                btnRef.LabelText.color = interactable ? BywaterUiHelpers.ParchmentText : BywaterUiHelpers.MutedSlate;
+
+                bool showAdv = opt.RogueAdvantage && hasScout && opt.SkillDc > 0;
+                btnRef.AdvBadgeRoot.SetActive(showAdv);
+
+                if (opt.SkillStat != ScenarioSkillStat.None && opt.SkillDc > 0)
+                {
+                    btnRef.DcBadgeRoot.SetActive(true);
+                    btnRef.DcBadgeText.text = $"DC {opt.SkillDc}";
+                    btnRef.DcBadgeText.color = interactable ? BywaterUiHelpers.BrassHighlight : BywaterUiHelpers.MutedSlate;
+                    BywaterUiHelpers.SetBorderColor(btnRef.DcBadgeRoot.transform, interactable ? BywaterUiHelpers.BrassHighlight : BywaterUiHelpers.MutedSlate);
+                }
+                else if (opt.GoldCost > 0)
+                {
+                    btnRef.DcBadgeRoot.SetActive(true);
+                    btnRef.DcBadgeText.text = $"{opt.GoldCost}g";
+                    btnRef.DcBadgeText.color = interactable ? BywaterUiHelpers.BrassHighlight : BywaterUiHelpers.DangerRed;
+                    BywaterUiHelpers.SetBorderColor(btnRef.DcBadgeRoot.transform, interactable ? BywaterUiHelpers.BrassHighlight : BywaterUiHelpers.DangerRed);
+                }
+                else
+                {
+                    btnRef.DcBadgeRoot.SetActive(false);
+                }
+
+                btnRef.Button.interactable = interactable;
+                BywaterUiHelpers.SetButtonColors(btnRef.Button, false);
+                btnRef.Root.SetActive(true);
+            }
+        }
+
+        private void BuildQuestJournalModal(Transform parent)
+        {
+            RectTransform modal = BywaterUiHelpers.CreatePanel(
+                parent,
+                "QuestJournalModal",
+                BywaterUiHelpers.PanelDarkBg,
+                withBrassOutline: true,
+                outlinePx: 2.2f);
+            modal.anchorMin = new Vector2(0.5f, 0.5f);
+            modal.anchorMax = new Vector2(0.5f, 0.5f);
+            modal.pivot = new Vector2(0.5f, 0.5f);
+            modal.anchoredPosition = Vector2.zero;
+            modal.sizeDelta = new Vector2(800f, 600f);
+            _questJournalModalRoot = modal.gameObject;
+
+            VerticalLayoutGroup vlg = modal.gameObject.AddComponent<VerticalLayoutGroup>();
+            vlg.padding = new RectOffset(20, 20, 14, 14);
+            vlg.spacing = 8f;
+            vlg.childControlWidth = true;
+            vlg.childControlHeight = true;
+            vlg.childForceExpandWidth = true;
+            vlg.childForceExpandHeight = false;
+
+            // 1. Header row
+            GameObject headerRow = new GameObject("QuestJournalHeader", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            headerRow.transform.SetParent(modal, false);
+            headerRow.AddComponent<LayoutElement>().preferredHeight = 38f;
+            HorizontalLayoutGroup hdrHlg = headerRow.GetComponent<HorizontalLayoutGroup>();
+            hdrHlg.spacing = 10f;
+            hdrHlg.childControlWidth = true;
+            hdrHlg.childControlHeight = true;
+            hdrHlg.childForceExpandWidth = false;
+            hdrHlg.childAlignment = TextAnchor.MiddleLeft;
+
+            TextMeshProUGUI titleLbl = BywaterUiHelpers.CreateDisplayLabel(
+                headerRow.transform,
+                "QuestJournalTitle",
+                "Bywater Quest Journal",
+                _font,
+                22f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Bold,
+                wrap: false);
+            titleLbl.overflowMode = TextOverflowModes.Truncate;
+            titleLbl.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+            Button closeBtn = BywaterUiHelpers.CreateButton(
+                headerRow.transform,
+                "QuestJournalCloseBtn",
+                "Close [Esc]",
+                _font,
+                HideQuestJournalModal,
+                15f);
+            closeBtn.gameObject.AddComponent<LayoutElement>().preferredWidth = 132f;
+
+            BywaterUiHelpers.CreateHeaderDivider(modal, "QuestJournalRule");
+
+            // 2. Main Story Quest Card
+            RectTransform storyCard = BywaterUiHelpers.CreatePanel(
+                modal,
+                "StoryQuestCard",
+                BywaterUiHelpers.CardBg,
+                withBrassOutline: true,
+                outlinePx: 1.4f);
+            storyCard.gameObject.AddComponent<LayoutElement>().preferredHeight = 192f;
+
+            VerticalLayoutGroup storyVlg = storyCard.gameObject.AddComponent<VerticalLayoutGroup>();
+            storyVlg.padding = new RectOffset(14, 14, 10, 10);
+            storyVlg.spacing = 5f;
+            storyVlg.childControlWidth = true;
+            storyVlg.childControlHeight = true;
+            storyVlg.childForceExpandWidth = true;
+            storyVlg.childForceExpandHeight = false;
+
+            GameObject storyTopRow = new GameObject("StoryQuestTopRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            storyTopRow.transform.SetParent(storyCard, false);
+            storyTopRow.AddComponent<LayoutElement>().preferredHeight = 28f;
+            HorizontalLayoutGroup stHlg = storyTopRow.GetComponent<HorizontalLayoutGroup>();
+            stHlg.spacing = 8f;
+            stHlg.childControlWidth = true;
+            stHlg.childControlHeight = true;
+            stHlg.childForceExpandWidth = false;
+            stHlg.childAlignment = TextAnchor.MiddleLeft;
+
+            _journalStoryTitleText = BywaterUiHelpers.CreateDisplayLabel(
+                storyTopRow.transform,
+                "StoryQuestTitle",
+                "Shadow Beneath Bywater",
+                _font,
+                18f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Bold,
+                wrap: false);
+            _journalStoryTitleText.overflowMode = TextOverflowModes.Truncate;
+            _journalStoryTitleText.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+            RectTransform statusBadge = BywaterUiHelpers.CreatePanel(
+                storyTopRow.transform,
+                "StoryQuestStatusBadge",
+                new Color(0.22f, 0.16f, 0.05f, 0.96f),
+                withBrassOutline: true,
+                outlinePx: 1.2f);
+            _journalStoryStatusBadgeRoot = statusBadge.gameObject;
+            LayoutElement badgeLe = statusBadge.gameObject.AddComponent<LayoutElement>();
+            badgeLe.preferredWidth = 192f;
+            badgeLe.minWidth = 192f;
+            badgeLe.preferredHeight = 26f;
+
+            _journalStoryStatusText = BywaterUiHelpers.CreateLabel(
+                statusBadge,
+                "StoryQuestStatusText",
+                "AVAILABLE",
+                _font,
+                15f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.Center,
+                FontStyles.Bold,
+                wrap: false);
+            _journalStoryStatusText.overflowMode = TextOverflowModes.Truncate;
+            BywaterUiHelpers.AddTextDropShadow(_journalStoryStatusText);
+            _journalStoryStatusText.rectTransform.anchorMin = Vector2.zero;
+            _journalStoryStatusText.rectTransform.anchorMax = Vector2.one;
+            _journalStoryStatusText.rectTransform.offsetMin = new Vector2(4f, 1f);
+            _journalStoryStatusText.rectTransform.offsetMax = new Vector2(-4f, -1f);
+
+            _journalStoryDescText = BywaterUiHelpers.CreateLabel(
+                storyCard,
+                "StoryQuestDesc",
+                string.Empty,
+                _font,
+                15f,
+                BywaterUiHelpers.ParchmentText,
+                TextAlignmentOptions.TopLeft,
+                FontStyles.Normal,
+                wrap: true);
+            _journalStoryDescText.gameObject.AddComponent<LayoutElement>().preferredHeight = 42f;
+
+            _journalStoryLeadText = BywaterUiHelpers.CreateLabel(
+                storyCard,
+                "StoryQuestLead",
+                string.Empty,
+                _font,
+                15f,
+                BywaterUiHelpers.InfoCyan,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Normal,
+                wrap: false);
+            _journalStoryLeadText.overflowMode = TextOverflowModes.Truncate;
+            _journalStoryLeadText.gameObject.AddComponent<LayoutElement>().preferredHeight = 22f;
+
+            _journalStoryRewardText = BywaterUiHelpers.CreateLabel(
+                storyCard,
+                "StoryQuestReward",
+                "Reward: 250g | 300 XP | Consecrated Buckler",
+                _font,
+                15f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Bold,
+                wrap: false);
+            _journalStoryRewardText.overflowMode = TextOverflowModes.Truncate;
+            _journalStoryRewardText.gameObject.AddComponent<LayoutElement>().preferredHeight = 22f;
+
+            GameObject storyActionRow = new GameObject("StoryQuestActionRow", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+            storyActionRow.transform.SetParent(storyCard, false);
+            storyActionRow.AddComponent<LayoutElement>().preferredHeight = 38f;
+            HorizontalLayoutGroup saHlg = storyActionRow.GetComponent<HorizontalLayoutGroup>();
+            saHlg.spacing = 10f;
+            saHlg.childControlWidth = true;
+            saHlg.childControlHeight = true;
+            saHlg.childForceExpandWidth = false;
+            saHlg.childAlignment = TextAnchor.MiddleLeft;
+
+            _journalStoryAcceptBtn = BywaterUiHelpers.CreateButton(
+                storyActionRow.transform,
+                "StoryQuestAcceptBtn",
+                "Accept Quest",
+                _font,
+                () => OnAcceptStoryQuestRequested?.Invoke(),
+                15f);
+            BywaterUiHelpers.SetButtonColors(_journalStoryAcceptBtn, true);
+            _journalStoryAcceptBtn.gameObject.AddComponent<LayoutElement>().preferredWidth = 160f;
+
+            _journalStoryTurnInBtn = BywaterUiHelpers.CreateButton(
+                storyActionRow.transform,
+                "StoryQuestTurnInBtn",
+                "Claim Reward (250g + Buckler)",
+                _font,
+                () => OnTurnInStoryQuestRequested?.Invoke(),
+                15f);
+            BywaterUiHelpers.SetButtonColors(_journalStoryTurnInBtn, true);
+            _journalStoryTurnInBtn.gameObject.AddComponent<LayoutElement>().preferredWidth = 296f;
+
+            _journalStoryActionHintText = BywaterUiHelpers.CreateLabel(
+                storyActionRow.transform,
+                "StoryQuestActionHint",
+                string.Empty,
+                _font,
+                15f,
+                BywaterUiHelpers.MutedSlate,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Normal,
+                wrap: false);
+            _journalStoryActionHintText.overflowMode = TextOverflowModes.Truncate;
+            _journalStoryActionHintText.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+            // 3. Bounties Section Header
+            TextMeshProUGUI bountiesHeader = BywaterUiHelpers.CreateDisplayLabel(
+                modal,
+                "BountiesSectionHeader",
+                "Bywater Notice Board Bounties",
+                _font,
+                17f,
+                BywaterUiHelpers.BrassHighlight,
+                TextAlignmentOptions.MidlineLeft,
+                FontStyles.Bold,
+                wrap: false);
+            bountiesHeader.overflowMode = TextOverflowModes.Truncate;
+            bountiesHeader.gameObject.AddComponent<LayoutElement>().preferredHeight = 24f;
+
+            // 4. Pooled 4 Bounty Rows
+            GameObject bountyList = new GameObject("BountyList", typeof(RectTransform), typeof(VerticalLayoutGroup));
+            bountyList.transform.SetParent(modal, false);
+            bountyList.AddComponent<LayoutElement>().flexibleHeight = 1f;
+            VerticalLayoutGroup bVlg = bountyList.GetComponent<VerticalLayoutGroup>();
+            bVlg.spacing = 6f;
+            bVlg.childControlWidth = true;
+            bVlg.childControlHeight = true;
+            bVlg.childForceExpandWidth = true;
+            bVlg.childForceExpandHeight = false;
+
+            _journalBountyRows.Clear();
+            for (int i = 0; i < 4; i++)
+            {
+                RectTransform rowRt = BywaterUiHelpers.CreatePanel(
+                    bountyList.transform,
+                    $"BountyRow_{i}",
+                    BywaterUiHelpers.CardBg,
+                    withBrassOutline: true,
+                    outlinePx: 1.2f);
+                rowRt.gameObject.AddComponent<LayoutElement>().preferredHeight = 64f;
+
+                HorizontalLayoutGroup rHlg = rowRt.gameObject.AddComponent<HorizontalLayoutGroup>();
+                rHlg.padding = new RectOffset(12, 12, 6, 6);
+                rHlg.spacing = 10f;
+                rHlg.childControlWidth = true;
+                rHlg.childControlHeight = true;
+                rHlg.childForceExpandWidth = false;
+                rHlg.childAlignment = TextAnchor.MiddleLeft;
+
+                GameObject infoCol = new GameObject("BountyInfoCol", typeof(RectTransform), typeof(VerticalLayoutGroup));
+                infoCol.transform.SetParent(rowRt, false);
+                infoCol.AddComponent<LayoutElement>().flexibleWidth = 1f;
+                VerticalLayoutGroup iVlg = infoCol.GetComponent<VerticalLayoutGroup>();
+                iVlg.spacing = 2f;
+                iVlg.childControlWidth = true;
+                iVlg.childControlHeight = true;
+                iVlg.childForceExpandWidth = true;
+                iVlg.childForceExpandHeight = false;
+
+                GameObject topLine = new GameObject("BountyTopLine", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+                topLine.transform.SetParent(infoCol.transform, false);
+                topLine.AddComponent<LayoutElement>().preferredHeight = 24f;
+                HorizontalLayoutGroup tHlg = topLine.GetComponent<HorizontalLayoutGroup>();
+                tHlg.spacing = 8f;
+                tHlg.childControlWidth = true;
+                tHlg.childControlHeight = true;
+                tHlg.childForceExpandWidth = false;
+                tHlg.childAlignment = TextAnchor.MiddleLeft;
+
+                TextMeshProUGUI bTitle = BywaterUiHelpers.CreateDisplayLabel(
+                    topLine.transform,
+                    "BountyTitle",
+                    string.Empty,
+                    _font,
+                    15.5f,
+                    BywaterUiHelpers.ParchmentText,
+                    TextAlignmentOptions.MidlineLeft,
+                    FontStyles.Bold,
+                    wrap: false);
+                bTitle.overflowMode = TextOverflowModes.Truncate;
+                bTitle.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
+
+                TextMeshProUGUI bReward = BywaterUiHelpers.CreateLabel(
+                    topLine.transform,
+                    "BountyReward",
+                    string.Empty,
+                    _font,
+                    15f,
+                    BywaterUiHelpers.BrassHighlight,
+                    TextAlignmentOptions.MidlineRight,
+                    FontStyles.Bold,
+                    wrap: false);
+                bReward.overflowMode = TextOverflowModes.Truncate;
+                bReward.gameObject.AddComponent<LayoutElement>().preferredWidth = 176f;
+
+                TextMeshProUGUI bProgDesc = BywaterUiHelpers.CreateLabel(
+                    infoCol.transform,
+                    "BountyProgressDesc",
+                    string.Empty,
+                    _font,
+                    15f,
+                    BywaterUiHelpers.MutedSlate,
+                    TextAlignmentOptions.MidlineLeft,
+                    FontStyles.Normal,
+                    wrap: false);
+                bProgDesc.overflowMode = TextOverflowModes.Truncate;
+                bProgDesc.gameObject.AddComponent<LayoutElement>().preferredHeight = 22f;
+
+                Button actBtn = BywaterUiHelpers.CreateButton(
+                    rowRt,
+                    $"BountyActionBtn_{i}",
+                    "Accept",
+                    _font,
+                    null,
+                    15f);
+                LayoutElement actLe = actBtn.gameObject.AddComponent<LayoutElement>();
+                actLe.preferredWidth = 116f;
+                actLe.preferredHeight = 38f;
+                TextMeshProUGUI actLbl = actBtn.GetComponentInChildren<TextMeshProUGUI>(true);
+                if (actLbl != null)
+                {
+                    actLbl.overflowMode = TextOverflowModes.Truncate;
+                }
+
+                BountyRowRefs rowRef = new BountyRowRefs
+                {
+                    Root = rowRt.gameObject,
+                    TitleText = bTitle,
+                    ProgressDescText = bProgDesc,
+                    RewardText = bReward,
+                    ActionButton = actBtn,
+                    ActionBtnLabel = actLbl,
+                    BoundQuestId = string.Empty
+                };
+
+                actBtn.onClick.AddListener(() =>
+                {
+                    if (string.IsNullOrEmpty(rowRef.BoundQuestId) || _cachedJournalSession == null)
+                    {
+                        return;
+                    }
+
+                    QuestStatus status = _cachedJournalSession.QuestJournal.GetBountyStatus(rowRef.BoundQuestId);
+                    if (status == QuestStatus.Available)
+                    {
+                        OnAcceptBountyRequested?.Invoke(rowRef.BoundQuestId);
+                    }
+                    else if (status == QuestStatus.ReadyToTurnIn)
+                    {
+                        OnTurnInBountyRequested?.Invoke(rowRef.BoundQuestId);
+                    }
+                });
+
+                _journalBountyRows.Add(rowRef);
+            }
+
+            _questJournalModalRoot.SetActive(false);
+        }
+
+        public void ToggleQuestJournalModal(bool? forceState = null, ExplorationSession session = null, BywaterM1Bundle bundle = null)
+        {
+            if (!_uiBuilt || _questJournalModalRoot == null)
+            {
+                return;
+            }
+
+            if (session != null)
+            {
+                _cachedJournalSession = session;
+            }
+            if (bundle != null)
+            {
+                _cachedBundle = bundle;
+            }
+
+            bool nextState = forceState ?? !_questJournalModalRoot.activeSelf;
+            if (nextState)
+            {
+                if (_partyDrawerRoot != null) _partyDrawerRoot.SetActive(false);
+                if (_shopModalRoot != null) _shopModalRoot.SetActive(false);
+                if (_templeModalRoot != null) _templeModalRoot.SetActive(false);
+                if (_settingsModalRoot != null) _settingsModalRoot.SetActive(false);
+                if (_quickResolveModalRoot != null) _quickResolveModalRoot.SetActive(false);
+                if (_encounterInterceptModalRoot != null) _encounterInterceptModalRoot.SetActive(false);
+                if (_scenarioEventModalRoot != null) _scenarioEventModalRoot.SetActive(false);
+                if (_levelUpModalRoot != null) _levelUpModalRoot.SetActive(false);
+
+                _questJournalModalRoot.SetActive(true);
+                _questJournalModalRoot.transform.SetAsLastSibling();
+                PlayModalPopIn(_questJournalModalRoot, 0.92f, 0.15f);
+
+                ExplorationSession targetSession = session ?? _cachedJournalSession;
+                BywaterM1Bundle targetBundle = bundle ?? _cachedBundle;
+                if (targetSession != null)
+                {
+                    RefreshQuestJournalModal(targetSession, targetBundle);
+                }
+            }
+            else
+            {
+                ResetModalPopIn(_questJournalModalRoot);
+                _questJournalModalRoot.SetActive(false);
+            }
+
+            SyncModalScrim();
+        }
+
+        public void HideQuestJournalModal()
+        {
+            ToggleQuestJournalModal(false);
+        }
+
+        public void RefreshQuestJournalModal(ExplorationSession session, BywaterM1Bundle bundle)
+        {
+            if (!_uiBuilt || _questJournalModalRoot == null || session == null)
+            {
+                return;
+            }
+
+            _cachedJournalSession = session;
+            if (bundle != null)
+            {
+                _cachedBundle = bundle;
+            }
+
+            string currentMapId = session.CurrentMap != null ? session.CurrentMap.MapId : "land_0";
+            bool inBywaterTown = string.Equals(currentMapId, "land_0", StringComparison.OrdinalIgnoreCase) &&
+                                 session.Position.ChebyshevDistance(StoryQuestDefinition.ShadowBeneathBywater.GiverCoord) <= 16;
+
+            ActiveQuestObjective storyObj = session.QuestJournal.GetStoryQuestObjective(currentMapId);
+            if (_journalStoryTitleText != null)
+            {
+                _journalStoryTitleText.text = storyObj.Title;
+            }
+
+            if (_journalStoryStatusText != null)
+            {
+                string statusLabel = storyObj.Status switch
+                {
+                    QuestStatus.Available => "AVAILABLE",
+                    QuestStatus.Active => "ACTIVE",
+                    QuestStatus.ReadyToTurnIn => "READY TO TURN IN",
+                    QuestStatus.Completed => "COMPLETED",
+                    _ => "AVAILABLE"
+                };
+                Color statusColor = storyObj.Status switch
+                {
+                    QuestStatus.Active => BywaterUiHelpers.InfoCyan,
+                    QuestStatus.ReadyToTurnIn => BywaterUiHelpers.SuccessGreen,
+                    QuestStatus.Completed => BywaterUiHelpers.MutedSlate,
+                    _ => BywaterUiHelpers.BrassHighlight
+                };
+                _journalStoryStatusText.text = statusLabel;
+                _journalStoryStatusText.color = statusColor;
+                if (_journalStoryStatusBadgeRoot != null)
+                {
+                    BywaterUiHelpers.SetBorderColor(_journalStoryStatusBadgeRoot.transform, statusColor);
+                }
+            }
+
+            if (_journalStoryDescText != null)
+            {
+                _journalStoryDescText.text = storyObj.ObjectiveText;
+            }
+
+            if (_journalStoryLeadText != null)
+            {
+                bool hasLead = !string.IsNullOrWhiteSpace(storyObj.OptionalLeadHint);
+                _journalStoryLeadText.gameObject.SetActive(hasLead);
+                if (hasLead)
+                {
+                    _journalStoryLeadText.text = storyObj.OptionalLeadHint;
+                }
+            }
+
+            if (_journalStoryRewardText != null)
+            {
+                _journalStoryRewardText.text = "Reward: " + storyObj.RewardSummary;
+            }
+
+            if (_journalStoryAcceptBtn != null)
+            {
+                bool canAccept = storyObj.Status == QuestStatus.Available;
+                _journalStoryAcceptBtn.gameObject.SetActive(canAccept);
+                _journalStoryAcceptBtn.interactable = canAccept;
+            }
+
+            if (_journalStoryTurnInBtn != null)
+            {
+                bool isReady = storyObj.Status == QuestStatus.ReadyToTurnIn;
+                _journalStoryTurnInBtn.gameObject.SetActive(isReady);
+                _journalStoryTurnInBtn.interactable = isReady && inBywaterTown;
+                BywaterUiHelpers.SetButtonColors(_journalStoryTurnInBtn, isReady && inBywaterTown);
+            }
+
+            if (_journalStoryActionHintText != null)
+            {
+                if (storyObj.Status == QuestStatus.ReadyToTurnIn && !inBywaterTown)
+                {
+                    _journalStoryActionHintText.text = "Return to Bywater Plaza (16, 8) to turn in";
+                    _journalStoryActionHintText.color = BywaterUiHelpers.BrassHighlight;
+                }
+                else if (storyObj.Status == QuestStatus.ReadyToTurnIn)
+                {
+                    _journalStoryActionHintText.text = "At Magistrate's Post - claim reward!";
+                    _journalStoryActionHintText.color = BywaterUiHelpers.SuccessGreen;
+                }
+                else if (storyObj.Status == QuestStatus.Active)
+                {
+                    _journalStoryActionHintText.text = "Active - track in top-right HUD pill.";
+                    _journalStoryActionHintText.color = BywaterUiHelpers.InfoCyan;
+                }
+                else if (storyObj.Status == QuestStatus.Completed)
+                {
+                    _journalStoryActionHintText.text = "Completed";
+                    _journalStoryActionHintText.color = BywaterUiHelpers.MutedSlate;
+                }
+                else
+                {
+                    _journalStoryActionHintText.text = "Or inspect Dispatch at (16, 8).";
+                    _journalStoryActionHintText.color = BywaterUiHelpers.MutedSlate;
+                }
+            }
+
+            IReadOnlyList<QuestDefinition> bounties = session.QuestJournal.Bounties;
+            for (int i = 0; i < _journalBountyRows.Count; i++)
+            {
+                BountyRowRefs row = _journalBountyRows[i];
+                if (i >= bounties.Count)
+                {
+                    row.BoundQuestId = string.Empty;
+                    row.Root.SetActive(false);
+                    continue;
+                }
+
+                QuestDefinition bounty = bounties[i];
+                QuestStatus bStatus = session.QuestJournal.GetBountyStatus(bounty.QuestId);
+                int progress = session.QuestJournal.GetBountyProgress(bounty.QuestId);
+
+                row.BoundQuestId = bounty.QuestId;
+                row.Root.SetActive(true);
+                row.TitleText.text = bounty.Title;
+                row.TitleText.color = bStatus == QuestStatus.Completed ? BywaterUiHelpers.MutedSlate : BywaterUiHelpers.ParchmentText;
+                row.ProgressDescText.text = $"{progress}/{bounty.TargetCount} slain - {bounty.LocationHint}";
+                row.ProgressDescText.color = bStatus == QuestStatus.ReadyToTurnIn ? BywaterUiHelpers.SuccessGreen : BywaterUiHelpers.MutedSlate;
+                row.RewardText.text = $"{bounty.GoldReward}g | {bounty.XpReward} XP";
+
+                if (bStatus == QuestStatus.Available)
+                {
+                    row.ActionBtnLabel.text = "Accept";
+                    row.ActionBtnLabel.color = BywaterUiHelpers.ParchmentText;
+                    row.ActionButton.interactable = true;
+                    BywaterUiHelpers.SetButtonColors(row.ActionButton, false);
+                }
+                else if (bStatus == QuestStatus.Active)
+                {
+                    row.ActionBtnLabel.text = $"{progress}/{bounty.TargetCount}";
+                    row.ActionBtnLabel.color = BywaterUiHelpers.InfoCyan;
+                    row.ActionButton.interactable = false;
+                    BywaterUiHelpers.SetButtonColors(row.ActionButton, false);
+                }
+                else if (bStatus == QuestStatus.ReadyToTurnIn)
+                {
+                    row.ActionBtnLabel.text = "Claim";
+                    row.ActionBtnLabel.color = inBywaterTown ? BywaterUiHelpers.BrassHighlight : BywaterUiHelpers.MutedSlate;
+                    row.ActionButton.interactable = inBywaterTown;
+                    BywaterUiHelpers.SetButtonColors(row.ActionButton, inBywaterTown);
+                }
+                else
+                {
+                    row.ActionBtnLabel.text = "Done";
+                    row.ActionBtnLabel.color = BywaterUiHelpers.MutedSlate;
+                    row.ActionButton.interactable = false;
+                    BywaterUiHelpers.SetButtonColors(row.ActionButton, false);
                 }
             }
         }

@@ -1299,21 +1299,25 @@ namespace Realmz.Data
             {
                 case "npc_blacksmith":
                 case "blacksmith":
+                case "villager_smith":
                 case "portrait_npc_blacksmith":
                 case "portrait_blacksmith":
                     return "npc_blacksmith";
                 case "npc_tanner":
                 case "tanner":
+                case "villager_tanner":
                 case "portrait_npc_tanner":
                 case "portrait_tanner":
                     return "npc_tanner";
                 case "npc_apothecary":
                 case "apothecary":
+                case "villager_apothecary":
                 case "portrait_npc_apothecary":
                 case "portrait_apothecary":
                     return "npc_apothecary";
                 case "npc_priestess":
                 case "priestess":
+                case "villager_priestess":
                 case "portrait_npc_priestess":
                 case "portrait_priestess":
                     return "npc_priestess";

@@ -558,6 +558,19 @@ Shader "Realmz/CartographyBillboard"
 
                 half3 lanternPool = albedo * _LanternPoolColor.rgb * (topDownLM.a * _LanternPoolIntensity);
 
+                half addMax = max(addLighting.r, max(addLighting.g, addLighting.b));
+                if (addMax > 0.60h)
+                {
+                    half addSoft = 0.60h + (addMax - 0.60h) / (1.0h + (addMax - 0.60h) * 3.8h);
+                    addLighting *= (addSoft / addMax);
+                }
+                half poolMax = max(lanternPool.r, max(lanternPool.g, lanternPool.b));
+                if (poolMax > 0.42h)
+                {
+                    half poolSoft = 0.42h + (poolMax - 0.42h) / (1.0h + (poolMax - 0.42h) * 3.0h);
+                    lanternPool *= (poolSoft / poolMax);
+                }
+
                 half warmBright = smoothstep(0.68h, 0.88h, albedoAlpha.r)
                                 * smoothstep(0.45h, 0.72h, albedoAlpha.g)
                                 * smoothstep(0.22h, 0.45h, albedoAlpha.r - albedoAlpha.b);
@@ -574,12 +587,12 @@ Shader "Realmz/CartographyBillboard"
                 half3 rawLit = ambientColor + directLight + addLighting + lanternPool;
                 // Soft-shoulder highlight compression prevents torch and lantern blowouts on bright sprites.
                 half maxLum = max(rawLit.r, max(rawLit.g, rawLit.b));
-                half compressedLum = maxLum <= 0.92h ? maxLum : 0.92h + (maxLum - 0.92h) / (1.0h + (maxLum - 0.92h) * 1.45h);
+                half compressedLum = maxLum <= 0.86h ? maxLum : 0.86h + (maxLum - 0.86h) / (1.0h + (maxLum - 0.86h) * 3.20h);
                 half3 litColor = maxLum > 0.0001h ? rawLit * (compressedLum / maxLum) : rawLit;
                 half3 color = litColor + emission;
                 half rim = pow(1.0h - saturate(dot(normalWS, (half3)viewDirWS)), 2.2h) * (half)(max(0.0, _GlobalNightRimStrength) * max(0.0, (float)_NightRimStrength));
                 rim = min(rim, 0.55h);
-                color += albedo * _NightRimColor.rgb * rim;
+                color += max(albedo, half3(0.18h, 0.21h, 0.28h)) * _NightRimColor.rgb * rim;
 
                 if (_StanceAuraStrength > 0.001h)
                 {

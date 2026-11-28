@@ -680,6 +680,9 @@ namespace RealmzCore.Combat
         private readonly bool[] _spellImmunities;
         private readonly int[] _lootItemIds;
         private readonly List<string> _specialAbilities;
+        private readonly List<CombatDamageTag> _weaknesses = new List<CombatDamageTag>();
+        private readonly HashSet<CombatDamageTag> _discoveredWeaknesses = new HashSet<CombatDamageTag>();
+        private readonly Dictionary<string, int> _skillCooldowns = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         public CombatantState(
             string id,
@@ -795,6 +798,11 @@ namespace RealmzCore.Combat
                 GetBaseApPerTurn(),
                 EquipApBonus,
                 GuardApDiscount);
+
+            if (side == CombatSide.Hero)
+            {
+                ActiveClassSkillIds = ClassSkillCatalog.GetUnlockedSkillIdsForHero(id, 1, role);
+            }
         }
 
         public static CombatantState FromHero(
@@ -876,6 +884,19 @@ namespace RealmzCore.Combat
             state.SetUndeadDamageBonusPct = hero.GetSetUndeadDamageBonusPct();
             state.MeleeApCost = hero.GetMeleeWeaponApCost(catalog);
             state.RangedApCost = hero.GetRangedWeaponApCost(catalog);
+            if (catalog != null &&
+                hero.Equipped.TryGetValue(EquipmentSlot.Weapon, out InventoryItem? wpn) &&
+                catalog.TryGetValue(wpn.ItemId, out ItemDefinition? wpnDef))
+            {
+                state.WeaponDamageTag = WeaknessAndBreakHelper.InferWeaponDamageTag(wpnDef.Name, isRanged: false);
+            }
+            if (catalog != null &&
+                hero.Equipped.TryGetValue(EquipmentSlot.MissileWeapon, out InventoryItem? msl) &&
+                catalog.TryGetValue(msl.ItemId, out ItemDefinition? mslDef))
+            {
+                state.RangedDamageTag = WeaknessAndBreakHelper.InferWeaponDamageTag(mslDef.Name, isRanged: true);
+            }
+            state.ActiveClassSkillIds = ClassSkillCatalog.GetUnlockedSkillIdsForHero(hero.Id, hero.Level, hero.Archetype);
             state.Economy.ResetSplitMpApTurn(
                 state.GetBaseMoveBudget(),
                 state.GetDndBonusMoveTiles(),
@@ -967,6 +988,9 @@ namespace RealmzCore.Combat
                 specialAbilities: monster.SpecialAbilities);
             state.BaseMpOverride = monster.BaseMp;
             state.BaseApOverride = monster.BaseAp;
+            state.ApplyDefaultMonsterWeaknesses(monster.Id);
+            state.WeaponDamageTag = WeaknessAndBreakHelper.InferWeaponDamageTag(monster.Name, isRanged: false);
+            state.RangedDamageTag = WeaknessAndBreakHelper.InferWeaponDamageTag(monster.Name, isRanged: true);
             state.Economy.ResetSplitMpApTurn(
                 state.GetBaseMoveBudget(),
                 state.GetDndBonusMoveTiles(),
@@ -1061,6 +1085,132 @@ namespace RealmzCore.Combat
         public int BaseApOverride { get; set; }
         public int MeleeApCost { get; set; } = CombatActionEconomy.StandardWeaponApCost;
         public int RangedApCost { get; set; } = CombatActionEconomy.StandardWeaponApCost;
+
+        public int MaxShields { get; set; }
+        public int CurrentShields { get; set; }
+        public bool IsBroken { get; set; }
+        public int BrokenRoundsRemaining { get; set; }
+        public IReadOnlyList<CombatDamageTag> Weaknesses => _weaknesses;
+        public HashSet<CombatDamageTag> DiscoveredWeaknesses => _discoveredWeaknesses;
+        public string TelegraphedSkillName { get; set; } = string.Empty;
+        public string TelegraphedTargetId { get; set; } = string.Empty;
+        public bool HasActiveTelegraph => !string.IsNullOrEmpty(TelegraphedSkillName);
+        public IReadOnlyList<string> ActiveClassSkillIds { get; set; } = Array.Empty<string>();
+        public Dictionary<string, int> SkillCooldowns => _skillCooldowns;
+        public CombatDamageTag WeaponDamageTag { get; set; } = CombatDamageTag.Slash;
+        public CombatDamageTag RangedDamageTag { get; set; } = CombatDamageTag.Pierce;
+
+        public void SetWeaknesses(IEnumerable<CombatDamageTag> weaknesses, int maxShields = -1)
+        {
+            _weaknesses.Clear();
+            if (weaknesses != null)
+            {
+                foreach (CombatDamageTag tag in weaknesses)
+                {
+                    if (!_weaknesses.Contains(tag))
+                    {
+                        _weaknesses.Add(tag);
+                    }
+                }
+            }
+
+            if (maxShields >= 0)
+            {
+                MaxShields = maxShields;
+                CurrentShields = maxShields;
+                IsBroken = false;
+                BrokenRoundsRemaining = 0;
+            }
+        }
+
+        public void ApplyDefaultMonsterWeaknesses(string monsterId = "")
+        {
+            WeaknessAndBreakHelper.GetDefaultsForMonster(
+                string.IsNullOrWhiteSpace(monsterId) ? Id : monsterId,
+                Name,
+                Role,
+                IsUndead,
+                out int defaultShields,
+                out CombatDamageTag[] defaultWeaknesses);
+            SetWeaknesses(defaultWeaknesses, defaultShields);
+        }
+
+        public bool HasWeakness(CombatDamageTag tag)
+        {
+            return _weaknesses.Contains(tag);
+        }
+
+        public bool RevealWeakness(CombatDamageTag tag)
+        {
+            if (!_weaknesses.Contains(tag))
+            {
+                return false;
+            }
+
+            _discoveredWeaknesses.Add(tag);
+            return true;
+        }
+
+        public bool ApplyShieldDamage(int amount)
+        {
+            if (amount <= 0 || MaxShields <= 0 || IsBroken)
+            {
+                return false;
+            }
+
+            CurrentShields = Math.Max(0, CurrentShields - amount);
+            if (CurrentShields <= 0)
+            {
+                IsBroken = true;
+                BrokenRoundsRemaining = 1;
+                ClearTelegraph();
+                return true;
+            }
+
+            return false;
+        }
+
+        public void ResetShields()
+        {
+            CurrentShields = MaxShields;
+            IsBroken = false;
+            BrokenRoundsRemaining = 0;
+        }
+
+        public void SetTelegraph(string skillName, string targetId = "")
+        {
+            TelegraphedSkillName = skillName ?? string.Empty;
+            TelegraphedTargetId = targetId ?? string.Empty;
+        }
+
+        public void ClearTelegraph()
+        {
+            TelegraphedSkillName = string.Empty;
+            TelegraphedTargetId = string.Empty;
+        }
+
+        public void TickSkillCooldowns()
+        {
+            if (_skillCooldowns.Count == 0)
+            {
+                return;
+            }
+
+            List<string> keys = new List<string>(_skillCooldowns.Keys);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                string key = keys[i];
+                int next = _skillCooldowns[key] - 1;
+                if (next <= 0)
+                {
+                    _skillCooldowns.Remove(key);
+                }
+                else
+                {
+                    _skillCooldowns[key] = next;
+                }
+            }
+        }
         public int GetBaseMoveBudget()
         {
             if (Side == CombatSide.Hero)
@@ -1715,6 +1865,41 @@ namespace RealmzCore.Combat
         public int HealingDone { get; }
     }
 
+    public sealed class ClassSkillPreview
+    {
+        public ClassSkillPreview(
+            bool canExecute,
+            string reason,
+            string skillId,
+            string skillName,
+            int apCost,
+            int spCost,
+            int cooldownRemaining,
+            IReadOnlyList<GridCoord>? affectedTiles = null,
+            IReadOnlyList<string>? affectedUnitIds = null)
+        {
+            CanExecute = canExecute;
+            Reason = reason ?? string.Empty;
+            SkillId = skillId ?? string.Empty;
+            SkillName = skillName ?? string.Empty;
+            ApCost = apCost;
+            SpCost = spCost;
+            CooldownRemaining = cooldownRemaining;
+            AffectedTiles = affectedTiles ?? Array.Empty<GridCoord>();
+            AffectedUnitIds = affectedUnitIds ?? Array.Empty<string>();
+        }
+
+        public bool CanExecute { get; }
+        public string Reason { get; }
+        public string SkillId { get; }
+        public string SkillName { get; }
+        public int ApCost { get; }
+        public int SpCost { get; }
+        public int CooldownRemaining { get; }
+        public IReadOnlyList<GridCoord> AffectedTiles { get; }
+        public IReadOnlyList<string> AffectedUnitIds { get; }
+    }
+
     public sealed class CombatActionResult
     {
         public CombatActionResult(
@@ -1724,7 +1909,12 @@ namespace RealmzCore.Combat
             int damageDealt = 0,
             int healingDone = 0,
             bool aooTriggered = false,
-            int apSpent = 0)
+            int apSpent = 0,
+            bool hitWeakness = false,
+            bool triggeredBreak = false,
+            string brokenTargetId = "",
+            bool interruptedTelegraph = false,
+            int shieldDamageDealt = 0)
         {
             Success = success;
             Message = message ?? string.Empty;
@@ -1733,6 +1923,11 @@ namespace RealmzCore.Combat
             HealingDone = healingDone;
             AoOTriggered = aooTriggered;
             ApSpent = apSpent;
+            HitWeakness = hitWeakness;
+            TriggeredBreak = triggeredBreak;
+            BrokenTargetId = brokenTargetId ?? string.Empty;
+            InterruptedTelegraph = interruptedTelegraph;
+            ShieldDamageDealt = shieldDamageDealt;
         }
 
         public bool Success { get; }
@@ -1742,5 +1937,10 @@ namespace RealmzCore.Combat
         public int HealingDone { get; }
         public bool AoOTriggered { get; }
         public int ApSpent { get; }
+        public bool HitWeakness { get; }
+        public bool TriggeredBreak { get; }
+        public string BrokenTargetId { get; }
+        public bool InterruptedTelegraph { get; }
+        public int ShieldDamageDealt { get; }
     }
 }

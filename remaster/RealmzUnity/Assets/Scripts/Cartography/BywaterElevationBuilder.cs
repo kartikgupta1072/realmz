@@ -31,10 +31,14 @@ namespace Realmz.Cartography
         private Mesh _ownedTerrainMesh;
         private Mesh _ownedWaterMesh;
         private Mesh _ownedApronMesh;
+        private GameObject _combatPatchObject;
+        private Mesh _ownedCombatPatchMesh;
         private CartographyWorldData _lastWorldData;
 
         private void OnDestroy()
         {
+            ClearCombatArenaPatch();
+
             if (_ownedTerrainMesh != null)
             {
                 if (terrainMeshFilter != null && terrainMeshFilter.sharedMesh == _ownedTerrainMesh)
@@ -117,6 +121,7 @@ namespace Realmz.Cartography
             LastBuiltMesh = builtMesh;
 
             terrainMeshFilter.sharedMesh = builtMesh;
+            terrainMeshCollider.cookingOptions = MeshColliderCookingOptions.UseFastMidphase;
             terrainMeshCollider.sharedMesh = builtMesh;
             terrainMeshRenderer.shadowCastingMode = ShadowCastingMode.On;
             terrainMeshRenderer.receiveShadows = true;
@@ -128,6 +133,112 @@ namespace Realmz.Cartography
 
             EnsureWaterPlane(data);
             EnsureOuterDioramaApron(data);
+            ClearCombatArenaPatch();
+        }
+
+        public void ApplyCombatArenaPatch(CartographyWorldData data, int minTileX, int maxTileX, int minTileY, int maxTileY)
+        {
+            if (data == null)
+            {
+                data = _lastWorldData ?? CartographyWorldData.BuildBywaterProofLayout();
+            }
+
+            if (_lastWorldData == null || LastBuiltMesh == null)
+            {
+                Rebuild(data);
+                return;
+            }
+
+            _lastWorldData = data;
+
+            int clampedMinX = Mathf.Clamp(Mathf.Min(minTileX, maxTileX) - 1, 0, data.Width - 1);
+            int clampedMaxX = Mathf.Clamp(Mathf.Max(minTileX, maxTileX) + 1, 0, data.Width - 1);
+            int clampedMinY = Mathf.Clamp(Mathf.Min(minTileY, maxTileY) - 1, 0, data.Height - 1);
+            int clampedMaxY = Mathf.Clamp(Mathf.Max(minTileY, maxTileY) + 1, 0, data.Height - 1);
+
+            Transform existing = transform.Find("CombatArenaTerrainPatch");
+            if (existing != null)
+            {
+                _combatPatchObject = existing.gameObject;
+            }
+            else if (_combatPatchObject == null)
+            {
+                _combatPatchObject = new GameObject("CombatArenaTerrainPatch");
+                _combatPatchObject.transform.SetParent(transform, false);
+            }
+
+            _combatPatchObject.transform.localPosition = Vector3.zero;
+            _combatPatchObject.transform.localRotation = Quaternion.identity;
+            _combatPatchObject.transform.localScale = Vector3.one;
+
+            MeshFilter mf = _combatPatchObject.GetComponent<MeshFilter>();
+            if (mf == null) mf = _combatPatchObject.AddComponent<MeshFilter>();
+            MeshRenderer mr = _combatPatchObject.GetComponent<MeshRenderer>();
+            if (mr == null) mr = _combatPatchObject.AddComponent<MeshRenderer>();
+            MeshCollider mc = _combatPatchObject.GetComponent<MeshCollider>();
+            if (mc == null) mc = _combatPatchObject.AddComponent<MeshCollider>();
+
+            if (_ownedCombatPatchMesh != null)
+            {
+                if (mf.sharedMesh == _ownedCombatPatchMesh) mf.sharedMesh = null;
+                if (mc.sharedMesh == _ownedCombatPatchMesh) mc.sharedMesh = null;
+                DestroySafe(_ownedCombatPatchMesh);
+                _ownedCombatPatchMesh = null;
+            }
+
+            Mesh patchMesh = BuildTerrainMeshRegion(data, clampedMinX, clampedMaxX, clampedMinY, clampedMaxY, 0.004f, out _);
+            _ownedCombatPatchMesh = patchMesh;
+
+            mf.sharedMesh = patchMesh;
+            mc.cookingOptions = MeshColliderCookingOptions.UseFastMidphase;
+            mc.sharedMesh = patchMesh;
+            mr.shadowCastingMode = ShadowCastingMode.On;
+            mr.receiveShadows = true;
+
+            Material sharedTerrainMat = terrainMaterial != null
+                ? terrainMaterial
+                : (terrainMeshRenderer != null ? terrainMeshRenderer.sharedMaterial : null);
+            if (sharedTerrainMat != null)
+            {
+                mr.sharedMaterial = sharedTerrainMat;
+            }
+        }
+
+        public void ClearCombatArenaPatch()
+        {
+            if (_combatPatchObject == null)
+            {
+                Transform existing = transform.Find("CombatArenaTerrainPatch");
+                if (existing != null)
+                {
+                    _combatPatchObject = existing.gameObject;
+                }
+            }
+
+            if (_ownedCombatPatchMesh != null)
+            {
+                if (_combatPatchObject != null)
+                {
+                    MeshFilter mf = _combatPatchObject.GetComponent<MeshFilter>();
+                    if (mf != null && mf.sharedMesh == _ownedCombatPatchMesh)
+                    {
+                        mf.sharedMesh = null;
+                    }
+                    MeshCollider mc = _combatPatchObject.GetComponent<MeshCollider>();
+                    if (mc != null && mc.sharedMesh == _ownedCombatPatchMesh)
+                    {
+                        mc.sharedMesh = null;
+                    }
+                }
+                DestroySafe(_ownedCombatPatchMesh);
+                _ownedCombatPatchMesh = null;
+            }
+
+            if (_combatPatchObject != null)
+            {
+                DestroySafe(_combatPatchObject);
+                _combatPatchObject = null;
+            }
         }
 
         public void EnsureWaterPlane()
@@ -207,29 +318,53 @@ namespace Realmz.Cartography
                 data = CartographyWorldData.BuildBywaterProofLayout();
             }
 
+            return BuildTerrainMeshRegion(data, 0, data.Width - 1, 0, data.Height - 1, 0f, out cliffTriangleCount);
+        }
+
+        internal static Mesh BuildTerrainMeshRegion(
+            CartographyWorldData data,
+            int startTx,
+            int endTx,
+            int startTy,
+            int endTy,
+            float yOffset,
+            out int cliffTriangleCount)
+        {
+            if (data == null)
+            {
+                data = CartographyWorldData.BuildBywaterProofLayout();
+            }
+
             int w = data.Width;
             int h = data.Height;
+            int minTx = Mathf.Clamp(startTx, 0, w - 1);
+            int maxTx = Mathf.Clamp(endTx, minTx, w - 1);
+            int minTy = Mathf.Clamp(startTy, 0, h - 1);
+            int maxTy = Mathf.Clamp(endTy, minTy, h - 1);
+            int regionW = maxTx - minTx + 1;
+            int regionH = maxTy - minTy + 1;
+
             const int sub = SubdivisionsPerTile;
             const float step = 1.0f / sub;
             const float chamferDrop = 0.06f;
 
-            int estimatedQuads = w * h * sub * sub;
-            List<Vector3> verts = new List<Vector3>(estimatedQuads + w * h * 4);
-            List<Vector3> norms = new List<Vector3>(estimatedQuads + w * h * 4);
-            List<Vector4> tangs = new List<Vector4>(estimatedQuads + w * h * 4);
-            List<Color> colors = new List<Color>(estimatedQuads + w * h * 4);
-            List<Vector2> uv0 = new List<Vector2>(estimatedQuads + w * h * 4);
-            List<Vector2> uv1 = new List<Vector2>(estimatedQuads + w * h * 4);
-            List<Vector2> uv2 = new List<Vector2>(estimatedQuads + w * h * 4);
-            List<int> tris = new List<int>(estimatedQuads * 6 + w * h * 12);
+            int estimatedQuads = regionW * regionH * sub * sub;
+            List<Vector3> verts = new List<Vector3>(estimatedQuads + regionW * regionH * 4);
+            List<Vector3> norms = new List<Vector3>(estimatedQuads + regionW * regionH * 4);
+            List<Vector4> tangs = new List<Vector4>(estimatedQuads + regionW * regionH * 4);
+            List<Color> colors = new List<Color>(estimatedQuads + regionW * regionH * 4);
+            List<Vector2> uv0 = new List<Vector2>(estimatedQuads + regionW * regionH * 4);
+            List<Vector2> uv1 = new List<Vector2>(estimatedQuads + regionW * regionH * 4);
+            List<Vector2> uv2 = new List<Vector2>(estimatedQuads + regionW * regionH * 4);
+            List<int> tris = new List<int>(estimatedQuads * 6 + regionW * regionH * 12);
 
             // Cache welded plateau vertices by (subgridX, subgridZ, quantizedElevation)
             Dictionary<long, int> plateauVertCache = new Dictionary<long, int>(estimatedQuads);
 
             // 1. Horizontal plateau surface quads (welded across contiguous equal-elevation tiles)
-            for (int ty = 0; ty < h; ty++)
+            for (int ty = minTy; ty <= maxTy; ty++)
             {
-                for (int tx = 0; tx < w; tx++)
+                for (int tx = minTx; tx <= maxTx; tx++)
                 {
                     CartographyTile tile = data.GetTile(tx, ty);
                     float yElev = tile.Elevation;
@@ -244,13 +379,13 @@ namespace Realmz.Cartography
                             int gzNorth = ty * sub + sy;
                             int gzSouth = gzNorth + 1;
 
-                            int i00 = GetOrAddPlateauVertex(data, w, h, gx0, gzSouth, step, yElev, elevKey, chamferDrop,
+                            int i00 = GetOrAddPlateauVertex(data, w, h, gx0, gzSouth, step, yElev, elevKey, chamferDrop, yOffset,
                                 plateauVertCache, verts, norms, tangs, colors, uv0, uv1, uv2);
-                            int i10 = GetOrAddPlateauVertex(data, w, h, gx1, gzSouth, step, yElev, elevKey, chamferDrop,
+                            int i10 = GetOrAddPlateauVertex(data, w, h, gx1, gzSouth, step, yElev, elevKey, chamferDrop, yOffset,
                                 plateauVertCache, verts, norms, tangs, colors, uv0, uv1, uv2);
-                            int i11 = GetOrAddPlateauVertex(data, w, h, gx1, gzNorth, step, yElev, elevKey, chamferDrop,
+                            int i11 = GetOrAddPlateauVertex(data, w, h, gx1, gzNorth, step, yElev, elevKey, chamferDrop, yOffset,
                                 plateauVertCache, verts, norms, tangs, colors, uv0, uv1, uv2);
-                            int i01 = GetOrAddPlateauVertex(data, w, h, gx0, gzNorth, step, yElev, elevKey, chamferDrop,
+                            int i01 = GetOrAddPlateauVertex(data, w, h, gx0, gzNorth, step, yElev, elevKey, chamferDrop, yOffset,
                                 plateauVertCache, verts, norms, tangs, colors, uv0, uv1, uv2);
 
                             // Winding for +Y up normal in Unity LH coords: (0, 2, 1) and (0, 3, 2)
@@ -269,12 +404,12 @@ namespace Realmz.Cartography
             int cliffTriStart = tris.Count;
             float topRimOffset = chamferDrop * 0.5f;
 
-            for (int ty = 0; ty < h; ty++)
+            for (int ty = minTy; ty <= maxTy; ty++)
             {
                 float zNorth = -ty;
                 float zSouth = -(ty + 1);
 
-                for (int tx = 0; tx < w; tx++)
+                for (int tx = minTx; tx <= maxTx; tx++)
                 {
                     CartographyTile hereTile = data.GetTile(tx, ty);
                     float eHere = hereTile.Elevation;
@@ -282,22 +417,22 @@ namespace Realmz.Cartography
                     float topY = eHere - topRimOffset;
 
                     // South face (neighbor at ty + 1, Z = -(ty + 1), outward Vector3.back)
-                    CheckAndEmitCliff(data, tx, ty + 1, eHere, biomeHint, topY, topRimOffset,
+                    CheckAndEmitCliff(data, tx, ty + 1, eHere, biomeHint, topY, topRimOffset, yOffset,
                         new Vector3(tx + 1, topY, zSouth), new Vector3(tx, topY, zSouth),
                         Vector3.back, verts, norms, tangs, colors, uv0, uv1, uv2, tris);
 
                     // North face (neighbor at ty - 1, Z = -ty, outward Vector3.forward)
-                    CheckAndEmitCliff(data, tx, ty - 1, eHere, biomeHint, topY, topRimOffset,
+                    CheckAndEmitCliff(data, tx, ty - 1, eHere, biomeHint, topY, topRimOffset, yOffset,
                         new Vector3(tx, topY, zNorth), new Vector3(tx + 1, topY, zNorth),
                         Vector3.forward, verts, norms, tangs, colors, uv0, uv1, uv2, tris);
 
                     // West face (neighbor at tx - 1, X = tx, outward Vector3.left)
-                    CheckAndEmitCliff(data, tx - 1, ty, eHere, biomeHint, topY, topRimOffset,
+                    CheckAndEmitCliff(data, tx - 1, ty, eHere, biomeHint, topY, topRimOffset, yOffset,
                         new Vector3(tx, topY, zSouth), new Vector3(tx, topY, zNorth),
                         Vector3.left, verts, norms, tangs, colors, uv0, uv1, uv2, tris);
 
                     // East face (neighbor at tx + 1, X = tx + 1, outward Vector3.right)
-                    CheckAndEmitCliff(data, tx + 1, ty, eHere, biomeHint, topY, topRimOffset,
+                    CheckAndEmitCliff(data, tx + 1, ty, eHere, biomeHint, topY, topRimOffset, yOffset,
                         new Vector3(tx + 1, topY, zNorth), new Vector3(tx + 1, topY, zSouth),
                         Vector3.right, verts, norms, tangs, colors, uv0, uv1, uv2, tris);
                 }
@@ -305,9 +440,14 @@ namespace Realmz.Cartography
 
             cliffTriangleCount = (tris.Count - cliffTriStart) / 3;
 
+            bool isFullMap = minTx == 0 && maxTx == w - 1 && minTy == 0 && maxTy == h - 1;
+            string meshName = isFullMap
+                ? $"Cartography_Terrain_{w}x{h}"
+                : $"Cartography_TerrainPatch_{minTx}_{maxTx}x{minTy}_{maxTy}";
+
             Mesh mesh = new Mesh
             {
-                name = $"Cartography_Terrain_{w}x{h}",
+                name = meshName,
                 indexFormat = verts.Count > 60000 ? IndexFormat.UInt32 : IndexFormat.UInt16
             };
             mesh.SetVertices(verts);
@@ -332,6 +472,7 @@ namespace Realmz.Cartography
             float yElev,
             int elevKey,
             float chamferDrop,
+            float yOffset,
             Dictionary<long, int> cache,
             List<Vector3> verts,
             List<Vector3> norms,
@@ -355,7 +496,7 @@ namespace Realmz.Cartography
             float rimDrop = ComputeCornerRimDrop(data, wx, worldY, yElev, chamferDrop);
 
             int idx = verts.Count;
-            verts.Add(new Vector3(wx, yElev - rimDrop, wz));
+            verts.Add(new Vector3(wx, yElev - rimDrop + yOffset, wz));
             norms.Add(Vector3.up);
             tangs.Add(new Vector4(1f, 0f, 0f, -1f));
             colors.Add(splat);
@@ -375,6 +516,7 @@ namespace Realmz.Cartography
             float biomeHint,
             float topY,
             float topRimOffset,
+            float yOffset,
             Vector3 topLeft,
             Vector3 topRight,
             Vector3 outwardDir,
@@ -410,10 +552,10 @@ namespace Realmz.Cartography
 
             float leftDrop = ComputeCornerRimDrop(data, topLeft.x, -topLeft.z, eHere, topRimOffset * 2f);
             float rightDrop = ComputeCornerRimDrop(data, topRight.x, -topRight.z, eHere, topRimOffset * 2f);
-            Vector3 adjTopLeft = new Vector3(topLeft.x, eHere - leftDrop, topLeft.z);
-            Vector3 adjTopRight = new Vector3(topRight.x, eHere - rightDrop, topRight.z);
-            Vector3 botRight = new Vector3(adjTopRight.x, botY, adjTopRight.z);
-            Vector3 botLeft = new Vector3(adjTopLeft.x, botY, adjTopLeft.z);
+            Vector3 adjTopLeft = new Vector3(topLeft.x, eHere - leftDrop + yOffset, topLeft.z);
+            Vector3 adjTopRight = new Vector3(topRight.x, eHere - rightDrop + yOffset, topRight.z);
+            Vector3 botRight = new Vector3(adjTopRight.x, botY + yOffset, adjTopRight.z);
+            Vector3 botLeft = new Vector3(adjTopLeft.x, botY + yOffset, adjTopLeft.z);
 
             Vector3 cliffNormal = (outwardDir + new Vector3(0f, 0.14f, 0f)).normalized;
             Vector3 tangDir = (adjTopRight - adjTopLeft).normalized;

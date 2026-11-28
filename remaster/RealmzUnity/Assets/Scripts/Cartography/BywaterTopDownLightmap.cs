@@ -162,138 +162,28 @@ namespace Realmz.Cartography
 
                     CartographyTile curTile = data.GetTile(tx, ty);
 
-                    // 1. Canopy circles (uncapped, bucket-accelerated)
-                    float canopyDarkness = 0f;
-                    List<int> propIndices = canopyBuckets[bIdx];
-                    if (propIndices != null)
-                    {
-                        for (int k = 0; k < propIndices.Count; k++)
-                        {
-                            CartographyPropPlacement prop = props[propIndices[k]];
-                            float radius = Mathf.Max(0.5f, prop.CanopyRadius);
-                            float dx = wx - prop.WorldPosition.x;
-                            float dz = wz - prop.WorldPosition.z;
-                            float distSq = dx * dx + dz * dz;
-                            if (distSq >= radius * radius)
-                            {
-                                continue;
-                            }
-
-                            float dist = Mathf.Sqrt(distSq);
-                            float t = Mathf.Clamp01((dist - radius * 0.25f) / (radius * 0.75f));
-                            float smooth = t * t * (3f - 2f * t);
-                            float blotch = (1f - smooth) * Mathf.Clamp01(prop.CanopyStrength);
-                            if (blotch > canopyDarkness)
-                            {
-                                canopyDarkness = blotch;
-                            }
-                        }
-                    }
-
-                    // 2. Dynamic cliff overhang AO (lower ny = further North +Z) and shoreline distance field
-                    float minLandDist = curTile.IsWater ? 10f : 0f;
+                    float canDark = 0f;
                     float cliffAO = 0f;
-                    bool checkLandDist = curTile.IsWater && waterBfsDist[tx, ty] <= 2;
-
-                    for (int nyOff = -1; nyOff <= 1; nyOff++)
-                    {
-                        int ny = ty + nyOff;
-                        if (ny < 0 || ny >= _worldHeight) continue;
-
-                        for (int nxOff = -1; nxOff <= 1; nxOff++)
-                        {
-                            int nx = tx + nxOff;
-                            if (nx < 0 || nx >= _worldWidth) continue;
-
-                            CartographyTile nb = data.GetTile(nx, ny);
-                            float cx = Mathf.Clamp(wx, nx, nx + 1f);
-                            float cy = Mathf.Clamp(worldY, ny, ny + 1f);
-                            float dx = wx - cx;
-                            float dy = worldY - cy;
-                            float d = Mathf.Sqrt(dx * dx + dy * dy);
-
-                            if (checkLandDist && !nb.IsWater)
-                            {
-                                int sideX = nx + (wx < nx + 0.5f ? -1 : 1);
-                                int sideY = ny + (worldY < ny + 0.5f ? -1 : 1);
-                                bool horizWater = data.InBounds(sideX, ny) && data.GetTile(sideX, ny).IsWater;
-                                bool vertWater = data.InBounds(nx, sideY) && data.GetTile(nx, sideY).IsWater;
-
-                                float cornerRadius = (horizWater && vertWater) ? 0.34f : 0.14f;
-                                float innerHalf = 0.5f - cornerRadius;
-                                float ox = Mathf.Max(Mathf.Abs(wx - (nx + 0.5f)) - innerHalf, 0f);
-                                float oy = Mathf.Max(Mathf.Abs(worldY - (ny + 0.5f)) - innerHalf, 0f);
-                                float dShore = Mathf.Max(0f, Mathf.Sqrt(ox * ox + oy * oy) + Mathf.Min(Mathf.Max(ox, oy), 0f) - cornerRadius);
-
-                                if (dShore < minLandDist)
-                                {
-                                    minLandDist = dShore;
-                                }
-                            }
-
-                            if (nb.Elevation > curTile.Elevation + 0.25f && d < 0.95f)
-                            {
-                                // In canonical coords, lower y is further North (+Z), casting stronger south-facing cliff AO
-                                float bias = ny < ty ? 0.36f : 0.24f;
-                                float cAO = (1f - d / 0.95f) * bias;
-                                if (cAO > cliffAO) cliffAO = cAO;
-                            }
-                        }
-                    }
-
-                    canopyDarkness = Mathf.Clamp01(Mathf.Max(canopyDarkness, cliffAO));
-                    if (curTile.IsWater && curTile.CobbleWeight > 0.4f)
-                    {
-                        canopyDarkness = Mathf.Max(canopyDarkness, 0.42f);
-                    }
-                    else if (curTile.IsWater && bridgeProps.Count > 0)
-                    {
-                        for (int bi = 0; bi < bridgeProps.Count; bi++)
-                        {
-                            CartographyPropPlacement bridge = props[bridgeProps[bi]];
-                            float halfSpanZ = bridge.SizeMeters.y * 0.5f + 0.25f;
-                            if (Mathf.Abs(wz - bridge.WorldPosition.z) <= halfSpanZ)
-                            {
-                                float halfW = bridge.SizeMeters.x * 0.5f;
-                                float dx = Mathf.Abs(wx - bridge.WorldPosition.x);
-                                if (dx < halfW + 0.25f)
-                                {
-                                    float spill = 1f - Mathf.Clamp01((dx - (halfW - 0.20f)) / 0.45f);
-                                    canopyDarkness = Mathf.Max(canopyDarkness, 0.24f * spill);
-                                }
-                            }
-                        }
-                    }
+                    float minLandDist = EvaluatePixelLightingAndShore(
+                        data,
+                        wx,
+                        wz,
+                        worldY,
+                        tx,
+                        ty,
+                        canopyBuckets[bIdx],
+                        bridgeProps,
+                        lanternBuckets[bIdx],
+                        checkLandDist: curTile.IsWater && waterBfsDist[tx, ty] <= 2,
+                        out canDark,
+                        out float lanternGlow);
 
                     float shoreProx = curTile.IsWater ? Mathf.Clamp01(1f - minLandDist / 0.55f) : 1f;
-
-                    // 3. Static lantern pools (uncapped, bucket-accelerated)
-                    float lanternGlow = 0f;
-                    List<int> lanternIndices = lanternBuckets[bIdx];
-                    if (lanternIndices != null)
-                    {
-                        for (int j = 0; j < lanternIndices.Count; j++)
-                        {
-                            CartographyLanternSource l = lanterns[lanternIndices[j]];
-                            float radius = Mathf.Max(0.5f, l.Radius);
-                            float dx = wx - l.WorldXZ.x;
-                            float dz = wz - l.WorldXZ.y;
-                            float distSq = dx * dx + dz * dz;
-                            if (distSq >= radius * radius)
-                            {
-                                continue;
-                            }
-
-                            float falloff = Mathf.Clamp01(1f - Mathf.Sqrt(distSq) / radius);
-                            lanternGlow += falloff * falloff * Mathf.Clamp01(l.Intensity);
-                        }
-                    }
-
                     int pixIdx = py * staticRes + px;
                     rawShore[pixIdx] = shoreProx;
                     waterPixelMask[pixIdx] = curTile.IsWater;
                     pixels[pixIdx] = new Color(
-                        1f - canopyDarkness,
+                        1f - canDark,
                         shoreProx,
                         Mathf.Clamp01(lanternGlow),
                         1f);
@@ -332,6 +222,323 @@ namespace Realmz.Cartography
             _worldStaticMap.Apply(false, false);
             _configured = true;
             _lastBlitValid = false;
+        }
+
+        public void UpdateWorldStaticRegion(
+            CartographyWorldData data,
+            int minTileX,
+            int maxTileX,
+            int minTileY,
+            int maxTileY)
+        {
+            if (!_configured ||
+                _worldStaticMap == null ||
+                data == null ||
+                data.Width != _worldWidth ||
+                data.Height != _worldHeight)
+            {
+                ConfigureFromWorldData(data);
+                return;
+            }
+
+            int staticRes = _worldStaticMap.width;
+            int minTx = Mathf.Clamp(minTileX - 2, 0, _worldWidth);
+            int maxTxExclusive = Mathf.Clamp(maxTileX + 3, minTx + 1, _worldWidth);
+            int minTy = Mathf.Clamp(minTileY - 2, 0, _worldHeight);
+            int maxTyExclusive = Mathf.Clamp(maxTileY + 3, minTy + 1, _worldHeight);
+
+            int pxMin = Mathf.Clamp(Mathf.FloorToInt((minTx / (float)_worldWidth) * staticRes), 0, staticRes - 1);
+            int pxMax = Mathf.Clamp(Mathf.CeilToInt((maxTxExclusive / (float)_worldWidth) * staticRes) - 1, pxMin, staticRes - 1);
+            float vLow = 1f - (maxTyExclusive / (float)_worldHeight);
+            float vHigh = 1f - (minTy / (float)_worldHeight);
+            int pyMin = Mathf.Clamp(Mathf.FloorToInt(vLow * staticRes), 0, staticRes - 1);
+            int pyMax = Mathf.Clamp(Mathf.CeilToInt(vHigh * staticRes) - 1, pyMin, staticRes - 1);
+
+            int haloPxMin = Mathf.Max(0, pxMin - 1);
+            int haloPxMax = Mathf.Min(staticRes - 1, pxMax + 1);
+            int haloPyMin = Mathf.Max(0, pyMin - 1);
+            int haloPyMax = Mathf.Min(staticRes - 1, pyMax + 1);
+
+            int haloW = haloPxMax - haloPxMin + 1;
+            int haloH = haloPyMax - haloPyMin + 1;
+            int patchW = pxMax - pxMin + 1;
+            int patchH = pyMax - pyMin + 1;
+
+            float worldMinX = minTx - 2f;
+            float worldMaxX = maxTxExclusive + 2f;
+            float worldMinY = minTy - 2f;
+            float worldMaxY = maxTyExclusive + 2f;
+
+            var props = data.Props;
+            List<int> regionCanopyProps = new List<int>(24);
+            List<int> regionBridgeProps = new List<int>(4);
+            for (int i = 0; i < props.Count; i++)
+            {
+                CartographyPropPlacement prop = props[i];
+                float wxProp = prop.WorldPosition.x;
+                float wyProp = -prop.WorldPosition.z;
+                if (prop.Kind == CartographyPropKind.StoneBridge)
+                {
+                    float halfW = prop.SizeMeters.x * 0.5f + 2f;
+                    float halfH = prop.SizeMeters.y * 0.5f + 2f;
+                    if (wxProp + halfW >= worldMinX && wxProp - halfW <= worldMaxX &&
+                        wyProp + halfH >= worldMinY && wyProp - halfH <= worldMaxY)
+                    {
+                        regionBridgeProps.Add(i);
+                    }
+                }
+
+                if (!prop.CastsCanopyShadow)
+                {
+                    continue;
+                }
+
+                float radius = Mathf.Max(0.5f, prop.CanopyRadius);
+                if (wxProp + radius >= worldMinX && wxProp - radius <= worldMaxX &&
+                    wyProp + radius >= worldMinY && wyProp - radius <= worldMaxY)
+                {
+                    regionCanopyProps.Add(i);
+                }
+            }
+
+            var lanterns = data.Lanterns;
+            List<int> regionLanterns = new List<int>(16);
+            for (int j = 0; j < lanterns.Count; j++)
+            {
+                CartographyLanternSource l = lanterns[j];
+                float radius = Mathf.Max(0.5f, l.Radius);
+                float lx = l.WorldXZ.x;
+                float ly = -l.WorldXZ.y;
+                if (lx + radius >= worldMinX && lx - radius <= worldMaxX &&
+                    ly + radius >= worldMinY && ly - radius <= worldMaxY)
+                {
+                    regionLanterns.Add(j);
+                }
+            }
+
+            Color[] haloPixels = new Color[haloW * haloH];
+            float[] rawShore = new float[haloW * haloH];
+            bool[] waterMask = new bool[haloW * haloH];
+
+            for (int hy = 0; hy < haloH; hy++)
+            {
+                int py = haloPyMin + hy;
+                float v = (py + 0.5f) / staticRes;
+                float worldY = (1f - v) * _worldHeight;
+                float wz = -worldY;
+                int ty = Mathf.Clamp(Mathf.FloorToInt(worldY), 0, _worldHeight - 1);
+
+                for (int hx = 0; hx < haloW; hx++)
+                {
+                    int px = haloPxMin + hx;
+                    float u = (px + 0.5f) / staticRes;
+                    float wx = u * _worldWidth;
+                    int tx = Mathf.Clamp(Mathf.FloorToInt(wx), 0, _worldWidth - 1);
+
+                    CartographyTile curTile = data.GetTile(tx, ty);
+                    float minLandDist = EvaluatePixelLightingAndShore(
+                        data,
+                        wx,
+                        wz,
+                        worldY,
+                        tx,
+                        ty,
+                        regionCanopyProps,
+                        regionBridgeProps,
+                        regionLanterns,
+                        checkLandDist: curTile.IsWater,
+                        out float canDark,
+                        out float lanternGlow);
+
+                    float shoreProx = curTile.IsWater ? Mathf.Clamp01(1f - minLandDist / 0.55f) : 1f;
+                    int hIdx = hy * haloW + hx;
+                    rawShore[hIdx] = shoreProx;
+                    waterMask[hIdx] = curTile.IsWater;
+                    haloPixels[hIdx] = new Color(
+                        1f - canDark,
+                        shoreProx,
+                        Mathf.Clamp01(lanternGlow),
+                        1f);
+                }
+            }
+
+            Color[] patchPixels = new Color[patchW * patchH];
+            for (int iy = 0; iy < patchH; iy++)
+            {
+                int py = pyMin + iy;
+                int hy = py - haloPyMin;
+                int hy0 = hy > 0 ? hy - 1 : 0;
+                int hy2 = hy + 1 < haloH ? hy + 1 : haloH - 1;
+                int row0 = hy0 * haloW;
+                int row1 = hy * haloW;
+                int row2 = hy2 * haloW;
+
+                for (int ix = 0; ix < patchW; ix++)
+                {
+                    int px = pxMin + ix;
+                    int hx = px - haloPxMin;
+                    int hIdx = row1 + hx;
+                    Color c = haloPixels[hIdx];
+
+                    if (waterMask[hIdx])
+                    {
+                        int hx0 = hx > 0 ? hx - 1 : 0;
+                        int hx2 = hx + 1 < haloW ? hx + 1 : haloW - 1;
+                        float smoothed =
+                            (rawShore[row0 + hx0] + 2f * rawShore[row0 + hx] + rawShore[row0 + hx2] +
+                             2f * rawShore[row1 + hx0] + 4f * rawShore[hIdx] + 2f * rawShore[row1 + hx2] +
+                             rawShore[row2 + hx0] + 2f * rawShore[row2 + hx] + rawShore[row2 + hx2]) * (1f / 16f);
+                        c.g = Mathf.Clamp01(smoothed);
+                    }
+
+                    patchPixels[iy * patchW + ix] = c;
+                }
+            }
+
+            _worldStaticMap.SetPixels(pxMin, pyMin, patchW, patchH, patchPixels);
+            _worldStaticMap.Apply(false, false);
+            _lastBlitValid = false;
+        }
+
+        private static float EvaluatePixelLightingAndShore(
+            CartographyWorldData data,
+            float wx,
+            float wz,
+            float worldY,
+            int tx,
+            int ty,
+            List<int> canopyPropIndices,
+            List<int> bridgeProps,
+            List<int> lanternIndices,
+            bool checkLandDist,
+            out float canopyDarkness,
+            out float lanternGlow)
+        {
+            var props = data.Props;
+            var lanterns = data.Lanterns;
+            CartographyTile curTile = data.GetTile(tx, ty);
+            int width = data.Width;
+            int height = data.Height;
+
+            canopyDarkness = 0f;
+            if (canopyPropIndices != null)
+            {
+                for (int k = 0; k < canopyPropIndices.Count; k++)
+                {
+                    CartographyPropPlacement prop = props[canopyPropIndices[k]];
+                    float radius = Mathf.Max(0.5f, prop.CanopyRadius);
+                    float dx = wx - prop.WorldPosition.x;
+                    float dz = wz - prop.WorldPosition.z;
+                    float distSq = dx * dx + dz * dz;
+                    if (distSq >= radius * radius)
+                    {
+                        continue;
+                    }
+
+                    float dist = Mathf.Sqrt(distSq);
+                    float t = Mathf.Clamp01((dist - radius * 0.25f) / (radius * 0.75f));
+                    float smooth = t * t * (3f - 2f * t);
+                    float blotch = (1f - smooth) * Mathf.Clamp01(prop.CanopyStrength);
+                    if (blotch > canopyDarkness)
+                    {
+                        canopyDarkness = blotch;
+                    }
+                }
+            }
+
+            float minLandDist = curTile.IsWater ? 10f : 0f;
+            float cliffAO = 0f;
+
+            for (int nyOff = -1; nyOff <= 1; nyOff++)
+            {
+                int ny = ty + nyOff;
+                if (ny < 0 || ny >= height) continue;
+
+                for (int nxOff = -1; nxOff <= 1; nxOff++)
+                {
+                    int nx = tx + nxOff;
+                    if (nx < 0 || nx >= width) continue;
+
+                    CartographyTile nb = data.GetTile(nx, ny);
+                    float cx = Mathf.Clamp(wx, nx, nx + 1f);
+                    float cy = Mathf.Clamp(worldY, ny, ny + 1f);
+                    float dx = wx - cx;
+                    float dy = worldY - cy;
+                    float d = Mathf.Sqrt(dx * dx + dy * dy);
+
+                    if (checkLandDist && !nb.IsWater)
+                    {
+                        int sideX = nx + (wx < nx + 0.5f ? -1 : 1);
+                        int sideY = ny + (worldY < ny + 0.5f ? -1 : 1);
+                        bool horizWater = data.InBounds(sideX, ny) && data.GetTile(sideX, ny).IsWater;
+                        bool vertWater = data.InBounds(nx, sideY) && data.GetTile(nx, sideY).IsWater;
+
+                        float cornerRadius = (horizWater && vertWater) ? 0.34f : 0.14f;
+                        float innerHalf = 0.5f - cornerRadius;
+                        float ox = Mathf.Max(Mathf.Abs(wx - (nx + 0.5f)) - innerHalf, 0f);
+                        float oy = Mathf.Max(Mathf.Abs(worldY - (ny + 0.5f)) - innerHalf, 0f);
+                        float dShore = Mathf.Max(0f, Mathf.Sqrt(ox * ox + oy * oy) + Mathf.Min(Mathf.Max(ox, oy), 0f) - cornerRadius);
+
+                        if (dShore < minLandDist)
+                        {
+                            minLandDist = dShore;
+                        }
+                    }
+
+                    if (nb.Elevation > curTile.Elevation + 0.25f && d < 0.95f)
+                    {
+                        float bias = ny < ty ? 0.36f : 0.24f;
+                        float cAO = (1f - d / 0.95f) * bias;
+                        if (cAO > cliffAO) cliffAO = cAO;
+                    }
+                }
+            }
+
+            canopyDarkness = Mathf.Clamp01(Mathf.Max(canopyDarkness, cliffAO));
+            if (curTile.IsWater && curTile.CobbleWeight > 0.4f)
+            {
+                canopyDarkness = Mathf.Max(canopyDarkness, 0.42f);
+            }
+            else if (curTile.IsWater && bridgeProps != null && bridgeProps.Count > 0)
+            {
+                for (int bi = 0; bi < bridgeProps.Count; bi++)
+                {
+                    CartographyPropPlacement bridge = props[bridgeProps[bi]];
+                    float halfSpanZ = bridge.SizeMeters.y * 0.5f + 0.25f;
+                    if (Mathf.Abs(wz - bridge.WorldPosition.z) <= halfSpanZ)
+                    {
+                        float halfW = bridge.SizeMeters.x * 0.5f;
+                        float dx = Mathf.Abs(wx - bridge.WorldPosition.x);
+                        if (dx < halfW + 0.25f)
+                        {
+                            float spill = 1f - Mathf.Clamp01((dx - (halfW - 0.20f)) / 0.45f);
+                            canopyDarkness = Mathf.Max(canopyDarkness, 0.24f * spill);
+                        }
+                    }
+                }
+            }
+
+            lanternGlow = 0f;
+            if (lanternIndices != null)
+            {
+                for (int j = 0; j < lanternIndices.Count; j++)
+                {
+                    CartographyLanternSource l = lanterns[lanternIndices[j]];
+                    float radius = Mathf.Max(0.5f, l.Radius);
+                    float dx = wx - l.WorldXZ.x;
+                    float dz = wz - l.WorldXZ.y;
+                    float distSq = dx * dx + dz * dz;
+                    if (distSq >= radius * radius)
+                    {
+                        continue;
+                    }
+
+                    float falloff = Mathf.Clamp01(1f - Mathf.Sqrt(distSq) / radius);
+                    lanternGlow += falloff * falloff * Mathf.Clamp01(l.Intensity);
+                }
+            }
+
+            return minLandDist;
         }
 
         public void SetFogOfWarData(byte[] states, int width, int height, bool enabled)

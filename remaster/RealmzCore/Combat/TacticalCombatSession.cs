@@ -1487,6 +1487,17 @@ namespace RealmzCore.Combat
             int totalDamage = 0;
             List<string> notes = new List<string>();
             List<string> loggedTargets = new List<string> { target.Id };
+            bool triggeredBreak = false;
+            string brokenTargetId = string.Empty;
+            bool interruptedTelegraph = false;
+            int shieldDamageDealt = 0;
+
+            if (!preview.IsAllyShove && target.HasActiveTelegraph)
+            {
+                target.ClearTelegraph();
+                interruptedTelegraph = true;
+                notes.Add("telegraphed attack interrupted");
+            }
 
             if (preview.TriggersKegExplosion)
             {
@@ -1602,11 +1613,51 @@ namespace RealmzCore.Combat
                 }
             }
 
+            if (!preview.IsAllyShove &&
+                target.IsAlive &&
+                target.MaxShields > 0 &&
+                !target.IsBroken &&
+                (preview.HitsWallOrBounds || preview.PushesOffLedge || !string.IsNullOrEmpty(preview.CollidingUnitId)))
+            {
+                int beforeSh = target.CurrentShields;
+                bool hadTel = target.HasActiveTelegraph;
+                bool broke = target.ApplyShieldDamage(1);
+                shieldDamageDealt += Math.Max(0, beforeSh - target.CurrentShields);
+                if (broke)
+                {
+                    triggeredBreak = true;
+                    brokenTargetId = target.Id;
+                    if (hadTel)
+                    {
+                        interruptedTelegraph = true;
+                    }
+                    target.Conditions.Apply(
+                        CharConditionId.Helpless,
+                        magnitude: 1,
+                        turnsRemaining: 1,
+                        baseRecoveryChancePercent: 0,
+                        canRecoverBySave: false,
+                        escalationStepPercent: 0);
+                    notes.Add("SHIELD BREAK! (Helpless 1 round)");
+                    AppendLog(actor.Id, actor.Name, "ShieldBreak",
+                        $"SHIELD BREAK! {target.Name} crashes hard and is staggered (Helpless 1 round)!",
+                        new[] { target.Id });
+                }
+            }
+
             string msg = $"{actor.Name} shoves {target.Name}: {string.Join(", ", notes)}.";
             AppendLog(actor.Id, actor.Name, "Shove", msg, loggedTargets, damageDealt: totalDamage);
             CheckOutcome();
 
-            return new CombatActionResult(true, msg, damageDealt: totalDamage, apSpent: preview.ApCost);
+            return new CombatActionResult(
+                true,
+                msg,
+                damageDealt: totalDamage,
+                apSpent: preview.ApCost,
+                triggeredBreak: triggeredBreak,
+                brokenTargetId: brokenTargetId,
+                interruptedTelegraph: interruptedTelegraph,
+                shieldDamageDealt: shieldDamageDealt);
         }
 
         public CombatActionResult TryMoveTo(GridCoord destination)
@@ -1863,10 +1914,24 @@ namespace RealmzCore.Combat
             List<AttackOutcome> outcomes = new List<AttackOutcome>();
             int totalDamage = 0;
             int swings = Math.Max(1, actor.NumAttacks);
+            bool hitWeakness = false;
+            bool triggeredBreak = false;
+            string brokenTargetId = string.Empty;
+            bool interruptedTelegraph = false;
+            int shieldDamageDealt = 0;
 
             for (int i = 0; i < swings && target.IsAlive; i++)
             {
-                AttackOutcome outcome = ResolveSingleMeleeSwing(actor, target, preview.IsFlanking, preview.AdvantageState);
+                AttackOutcome outcome = ResolveSingleMeleeSwing(
+                    actor,
+                    target,
+                    preview.IsFlanking,
+                    preview.AdvantageState,
+                    ref hitWeakness,
+                    ref triggeredBreak,
+                    ref brokenTargetId,
+                    ref interruptedTelegraph,
+                    ref shieldDamageDealt);
                 outcomes.Add(outcome);
                 totalDamage += outcome.DamageDealt;
             }
@@ -1876,7 +1941,17 @@ namespace RealmzCore.Combat
             AppendLog(actor.Id, actor.Name, "MeleeAttack", msg, new[] { target.Id }, damageDealt: totalDamage);
             CheckOutcome();
 
-            return new CombatActionResult(true, msg, outcomes, damageDealt: totalDamage, apSpent: preview.ApCost);
+            return new CombatActionResult(
+                true,
+                msg,
+                outcomes,
+                damageDealt: totalDamage,
+                apSpent: preview.ApCost,
+                hitWeakness: hitWeakness,
+                triggeredBreak: triggeredBreak,
+                brokenTargetId: brokenTargetId,
+                interruptedTelegraph: interruptedTelegraph,
+                shieldDamageDealt: shieldDamageDealt);
         }
 
         public CombatActionResult ExecuteRangedAttack(string targetId)
@@ -1945,24 +2020,49 @@ namespace RealmzCore.Combat
                 attackerCritBonusPct: actor.CritBonusPct,
                 advantageState: preview.AdvantageState);
 
-            int dealtDamage = ApplyUndeadDamageBonus(actor, target, outcome.DamageDealt);
-            if (dealtDamage > 0)
-            {
-                bool wasAlive = target.IsAlive;
-                target.Hp = Math.Max(0, target.Hp - dealtDamage);
-                actor.CombatDamageDealt += dealtDamage;
-                if (wasAlive && !target.IsAlive)
-                {
-                    actor.CombatKills++;
-                }
-            }
+            bool hitWeakness = false;
+            bool triggeredBreak = false;
+            string brokenTargetId = string.Empty;
+            bool interruptedTelegraph = false;
+            int shieldDamageDealt = 0;
+
+            int rawDealt = ApplyUndeadDamageBonus(actor, target, outcome.DamageDealt);
+            int shieldStrip = outcome.Kind == AttackOutcomeKind.CriticalHit ? 2 : 1;
+            int dealtDamage = rawDealt > 0
+                ? ApplyWeaknessBreakAndDamage(
+                    actor,
+                    target,
+                    rawDealt,
+                    actor.RangedDamageTag,
+                    shieldStrip,
+                    extraShieldDamage: 0,
+                    ref hitWeakness,
+                    ref triggeredBreak,
+                    ref brokenTargetId,
+                    ref interruptedTelegraph,
+                    ref shieldDamageDealt)
+                : 0;
+
+            AttackOutcome finalOutcome = dealtDamage != outcome.DamageDealt
+                ? new AttackOutcome(outcome.Kind, outcome.Roll, outcome.HitChancePercent, outcome.BaseDamageRolled, dealtDamage)
+                : outcome;
 
             string costLabel = actor.Economy.IsDnd5eMode ? "Main Action" : $"{preview.ApCost} AP";
-            string msg = $"{actor.Name} fires at {target.Name} ({costLabel}): {outcome.Kind} ({dealtDamage} dmg).";
+            string msg = $"{actor.Name} fires at {target.Name} ({costLabel}): {finalOutcome.Kind} ({dealtDamage} dmg).";
             AppendLog(actor.Id, actor.Name, "RangedAttack", msg, new[] { target.Id }, damageDealt: dealtDamage);
             CheckOutcome();
 
-            return new CombatActionResult(true, msg, new[] { outcome }, damageDealt: dealtDamage, apSpent: preview.ApCost);
+            return new CombatActionResult(
+                true,
+                msg,
+                new[] { finalOutcome },
+                damageDealt: dealtDamage,
+                apSpent: preview.ApCost,
+                hitWeakness: hitWeakness,
+                triggeredBreak: triggeredBreak,
+                brokenTargetId: brokenTargetId,
+                interruptedTelegraph: interruptedTelegraph,
+                shieldDamageDealt: shieldDamageDealt);
         }
 
         public CombatDestructibleProp AddDestructibleProp(string propId, GridCoord coord, CombatArenaObstacleKind kind)
@@ -2571,6 +2671,13 @@ namespace RealmzCore.Combat
 
             int totalDamage = 0;
             int totalHealing = 0;
+            bool hitWeakness = false;
+            bool triggeredBreak = false;
+            string brokenTargetId = string.Empty;
+            bool interruptedTelegraph = false;
+            int shieldDamageDealt = 0;
+            CombatDamageTag spellTag = WeaknessAndBreakHelper.InferSpellDamageTag(spell);
+            int spellShieldStrip = p >= 2 ? 2 : 1;
             List<string> immuneTargetNames = new List<string>();
             DiceSpec? effectSpec = null;
             if (!string.IsNullOrWhiteSpace(spell.EffectDice) && DiceSpec.TryParse(spell.EffectDice, out DiceSpec parsed))
@@ -2657,19 +2764,48 @@ namespace RealmzCore.Combat
 
                         dmg = ApplyUndeadDamageBonus(caster, target, dmg);
 
-                        bool wasAlive = target.IsAlive;
-                        target.Hp = Math.Max(0, target.Hp - dmg);
-                        totalDamage += dmg;
-                        caster.CombatDamageDealt += dmg;
-                        if (wasAlive && !target.IsAlive)
-                        {
-                            caster.CombatKills++;
-                        }
+                        int actualDmg = ApplyWeaknessBreakAndDamage(
+                            caster,
+                            target,
+                            dmg,
+                            spellTag,
+                            spellShieldStrip,
+                            extraShieldDamage: 0,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
+                        totalDamage += actualDmg;
+                    }
+                    else if (!saved && spell.AppliedCondition.HasValue && target.IsAlive)
+                    {
+                        ApplyWeaknessBreakAndDamage(
+                            caster,
+                            target,
+                            0,
+                            spellTag,
+                            spellShieldStrip,
+                            extraShieldDamage: 0,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
                     }
 
                     if (!saved && spell.AppliedCondition.HasValue && target.IsAlive)
                     {
                         CharConditionId cond = spell.AppliedCondition.Value;
+                        if ((cond == CharConditionId.Helpless ||
+                             cond == CharConditionId.Confused ||
+                             cond == CharConditionId.RunsAway ||
+                             cond == CharConditionId.TurnedToStone) &&
+                            target.HasActiveTelegraph)
+                        {
+                            target.ClearTelegraph();
+                            interruptedTelegraph = true;
+                        }
                         int step = ConditionEffects.IsCrowdControl(cond) ? 15 : 10;
                         int duration = spell.ConditionDuration > 0 ? spell.ConditionDuration + powerDurationBonus : -1;
                         target.Conditions.Apply(
@@ -2718,7 +2854,17 @@ namespace RealmzCore.Combat
             AppendLog(caster.Id, caster.Name, "CastSpell", msg, targetIds, damageDealt: totalDamage, healingDone: totalHealing);
             CheckOutcome();
 
-            return new CombatActionResult(true, msg, damageDealt: totalDamage, healingDone: totalHealing, apSpent: preview.ApCost);
+            return new CombatActionResult(
+                true,
+                msg,
+                damageDealt: totalDamage,
+                healingDone: totalHealing,
+                apSpent: preview.ApCost,
+                hitWeakness: hitWeakness,
+                triggeredBreak: triggeredBreak,
+                brokenTargetId: brokenTargetId,
+                interruptedTelegraph: interruptedTelegraph,
+                shieldDamageDealt: shieldDamageDealt);
         }
 
         public int ApplySurfaceInteraction(
@@ -3045,6 +3191,13 @@ namespace RealmzCore.Combat
                 if (cleared.Count > 0)
                 {
                     AppendLog(actor.Id, actor.Name, "ConditionEnd", $"{actor.Name} recovers from {string.Join(", ", cleared)}.");
+                }
+
+                if (actor.IsBroken && actor.BrokenRoundsRemaining <= 0 && !actor.Conditions.Has(CharConditionId.Helpless))
+                {
+                    actor.ResetShields();
+                    AppendLog(actor.Id, actor.Name, "ShieldRecover",
+                        $"{actor.Name} recovers from Shield Break ({actor.CurrentShields}/{actor.MaxShields} shields).");
                 }
 
                 if (actor.IsProne && !actor.PronePendingMovePenalty)
@@ -3595,6 +3748,25 @@ namespace RealmzCore.Combat
             bool isFlanking,
             RollAdvantageState advantageState = RollAdvantageState.Normal)
         {
+            bool hw = false;
+            bool tb = false;
+            string bt = string.Empty;
+            bool it = false;
+            int sd = 0;
+            return ResolveSingleMeleeSwing(attacker, defender, isFlanking, advantageState, ref hw, ref tb, ref bt, ref it, ref sd);
+        }
+
+        private AttackOutcome ResolveSingleMeleeSwing(
+            CombatantState attacker,
+            CombatantState defender,
+            bool isFlanking,
+            RollAdvantageState advantageState,
+            ref bool hitWeakness,
+            ref bool triggeredBreak,
+            ref string brokenTargetId,
+            ref bool interruptedTelegraph,
+            ref int shieldDamageDealt)
+        {
             DiceSpec weapon = DiceSpec.TryParse(attacker.WeaponDice, out DiceSpec parsed)
                 ? parsed
                 : DiceSpec.Parse("1d4");
@@ -3623,17 +3795,22 @@ namespace RealmzCore.Combat
                 attackerCritBonusPct: attacker.CritBonusPct,
                 advantageState: advantageState);
 
-            int dealtDamage = ApplyUndeadDamageBonus(attacker, defender, outcome.DamageDealt);
-            if (dealtDamage > 0)
-            {
-                bool wasAlive = defender.IsAlive;
-                defender.Hp = Math.Max(0, defender.Hp - dealtDamage);
-                attacker.CombatDamageDealt += dealtDamage;
-                if (wasAlive && !defender.IsAlive)
-                {
-                    attacker.CombatKills++;
-                }
-            }
+            int rawDealt = ApplyUndeadDamageBonus(attacker, defender, outcome.DamageDealt);
+            int shieldStrip = outcome.Kind == AttackOutcomeKind.CriticalHit ? 2 : 1;
+            int dealtDamage = rawDealt > 0
+                ? ApplyWeaknessBreakAndDamage(
+                    attacker,
+                    defender,
+                    rawDealt,
+                    attacker.WeaponDamageTag,
+                    shieldStrip,
+                    extraShieldDamage: 0,
+                    ref hitWeakness,
+                    ref triggeredBreak,
+                    ref brokenTargetId,
+                    ref interruptedTelegraph,
+                    ref shieldDamageDealt)
+                : 0;
 
             return dealtDamage != outcome.DamageDealt
                 ? new AttackOutcome(
@@ -3643,6 +3820,818 @@ namespace RealmzCore.Combat
                     outcome.BaseDamageRolled,
                     dealtDamage)
                 : outcome;
+        }
+
+        private int ApplyWeaknessBreakAndDamage(
+            CombatantState attacker,
+            CombatantState target,
+            int rawDamage,
+            CombatDamageTag damageTag,
+            int shieldDamageOnWeakness,
+            int extraShieldDamage,
+            ref bool hitWeakness,
+            ref bool triggeredBreak,
+            ref string brokenTargetId,
+            ref bool interruptedTelegraph,
+            ref int shieldDamageDealt)
+        {
+            int dmg = Math.Max(0, rawDamage);
+            if (dmg > 0 && target.IsBroken)
+            {
+                dmg = Math.Max(1, (int)Math.Round(dmg * 1.5, MidpointRounding.AwayFromZero));
+            }
+
+            bool isWeak = target.HasWeakness(damageTag);
+            if (isWeak)
+            {
+                hitWeakness = true;
+                target.RevealWeakness(damageTag);
+                if (dmg > 0)
+                {
+                    dmg = Math.Max(1, (int)Math.Round(dmg * 1.25, MidpointRounding.AwayFromZero));
+                }
+            }
+
+            if (dmg > 0)
+            {
+                bool wasAlive = target.IsAlive;
+                target.Hp = Math.Max(0, target.Hp - dmg);
+                attacker.CombatDamageDealt += dmg;
+                if (wasAlive && !target.IsAlive)
+                {
+                    attacker.CombatKills++;
+                }
+            }
+
+            int totalShieldStrip = (isWeak ? Math.Max(1, shieldDamageOnWeakness) : 0) + Math.Max(0, extraShieldDamage);
+            if (totalShieldStrip > 0 && target.IsAlive && target.MaxShields > 0 && !target.IsBroken)
+            {
+                int beforeShields = target.CurrentShields;
+                bool hadTelegraph = target.HasActiveTelegraph;
+                bool broke = target.ApplyShieldDamage(totalShieldStrip);
+                shieldDamageDealt += Math.Max(0, beforeShields - target.CurrentShields);
+                if (broke)
+                {
+                    triggeredBreak = true;
+                    brokenTargetId = target.Id;
+                    if (hadTelegraph)
+                    {
+                        interruptedTelegraph = true;
+                    }
+
+                    target.Conditions.Apply(
+                        CharConditionId.Helpless,
+                        magnitude: 1,
+                        turnsRemaining: 1,
+                        baseRecoveryChancePercent: 0,
+                        canRecoverBySave: false,
+                        escalationStepPercent: 0);
+                    string interruptNote = hadTelegraph ? " Telegraphed attack interrupted!" : string.Empty;
+                    AppendLog(
+                        attacker.Id,
+                        attacker.Name,
+                        "ShieldBreak",
+                        $"SHIELD BREAK! {target.Name} is staggered (Helpless 1 round)!{interruptNote}",
+                        new[] { target.Id });
+                }
+            }
+
+            return dmg;
+        }
+
+        public ClassSkillPreview PreviewClassSkill(string actorId, string skillId, GridCoord targetCoord)
+        {
+            CombatantState? actor = GetCombatant(actorId);
+            ClassSkillDefinition? skill = ClassSkillCatalog.GetById(skillId);
+            if (actor == null || skill == null || !actor.IsConscious)
+            {
+                return new ClassSkillPreview(
+                    false,
+                    "Actor or class skill unavailable.",
+                    skillId ?? string.Empty,
+                    skill?.Name ?? string.Empty,
+                    skill?.ApCost ?? 0,
+                    skill?.SpCost ?? 0,
+                    0);
+            }
+
+            bool hasSkill = false;
+            for (int i = 0; i < actor.ActiveClassSkillIds.Count; i++)
+            {
+                if (string.Equals(actor.ActiveClassSkillIds[i], skill.SkillId, StringComparison.OrdinalIgnoreCase))
+                {
+                    hasSkill = true;
+                    break;
+                }
+            }
+
+            if (!hasSkill)
+            {
+                return new ClassSkillPreview(
+                    false,
+                    $"{actor.Name} has not unlocked {skill.Name}.",
+                    skill.SkillId,
+                    skill.Name,
+                    skill.ApCost,
+                    skill.SpCost,
+                    0);
+            }
+
+            int cd = actor.SkillCooldowns.TryGetValue(skill.SkillId, out int rem) ? rem : 0;
+            if (cd > 0)
+            {
+                return new ClassSkillPreview(
+                    false,
+                    $"{skill.Name} is on cooldown ({cd} round(s) remaining).",
+                    skill.SkillId,
+                    skill.Name,
+                    skill.ApCost,
+                    skill.SpCost,
+                    cd);
+            }
+
+            if (actor.Sp < skill.SpCost)
+            {
+                return new ClassSkillPreview(
+                    false,
+                    $"Insufficient SP ({skill.Name} requires {skill.SpCost} SP).",
+                    skill.SkillId,
+                    skill.Name,
+                    skill.ApCost,
+                    skill.SpCost,
+                    0);
+            }
+
+            bool hasAp = actor.Economy.UsesApForActions
+                ? actor.Economy.HasApFor(skill.ApCost)
+                : actor.Economy.HasSlot(skill.ApCost <= 2 ? CombatActionSlot.BonusAction : CombatActionSlot.MainAction);
+            if (!hasAp)
+            {
+                return new ClassSkillPreview(
+                    false,
+                    $"Insufficient AP ({skill.Name} requires {skill.ApCost} AP).",
+                    skill.SkillId,
+                    skill.Name,
+                    skill.ApCost,
+                    skill.SpCost,
+                    0);
+            }
+
+            GridCoord resolvedTarget = skill.TargetMode == ClassSkillTargetMode.Self ? actor.Position : targetCoord;
+            if (!Grid.InBounds(resolvedTarget))
+            {
+                return new ClassSkillPreview(
+                    false,
+                    "Target tile is out of bounds.",
+                    skill.SkillId,
+                    skill.Name,
+                    skill.ApCost,
+                    skill.SpCost,
+                    0);
+            }
+
+            int dist = actor.Position.ChebyshevDistance(resolvedTarget);
+            if (dist < skill.MinRange || dist > skill.MaxRange)
+            {
+                return new ClassSkillPreview(
+                    false,
+                    $"{skill.Name} target is out of range ({skill.MinRange}..{skill.MaxRange}).",
+                    skill.SkillId,
+                    skill.Name,
+                    skill.ApCost,
+                    skill.SpCost,
+                    0);
+            }
+
+            if (skill.MaxRange > 1 && resolvedTarget != actor.Position)
+            {
+                LosResult los = CheckLineOfSight(actor.Position, resolvedTarget, includeSteamObscuration: false);
+                if (los.Kind == LosKind.Blocked)
+                {
+                    return new ClassSkillPreview(
+                        false,
+                        "Line of sight to target is blocked.",
+                        skill.SkillId,
+                        skill.Name,
+                        skill.ApCost,
+                        skill.SpCost,
+                        0);
+                }
+            }
+
+            List<GridCoord> tiles = new List<GridCoord>();
+            List<string> unitIds = new List<string>();
+            CollectClassSkillTargets(actor, skill, resolvedTarget, tiles, unitIds);
+
+            if ((skill.TargetMode == ClassSkillTargetMode.SingleEnemy || skill.TargetMode == ClassSkillTargetMode.SingleAlly) &&
+                unitIds.Count == 0)
+            {
+                string needed = skill.TargetMode == ClassSkillTargetMode.SingleEnemy ? "living enemy" : "living ally";
+                return new ClassSkillPreview(
+                    false,
+                    $"{skill.Name} requires a {needed} at {resolvedTarget}.",
+                    skill.SkillId,
+                    skill.Name,
+                    skill.ApCost,
+                    skill.SpCost,
+                    0,
+                    tiles,
+                    unitIds);
+            }
+
+            return new ClassSkillPreview(
+                true,
+                string.Empty,
+                skill.SkillId,
+                skill.Name,
+                skill.ApCost,
+                skill.SpCost,
+                0,
+                tiles,
+                unitIds);
+        }
+
+        private void CollectClassSkillTargets(
+            CombatantState actor,
+            ClassSkillDefinition skill,
+            GridCoord center,
+            List<GridCoord> tiles,
+            List<string> unitIds)
+        {
+            if (skill.AoeRadius > 0)
+            {
+                for (int dy = -skill.AoeRadius; dy <= skill.AoeRadius; dy++)
+                {
+                    for (int dx = -skill.AoeRadius; dx <= skill.AoeRadius; dx++)
+                    {
+                        GridCoord c = new GridCoord(center.X + dx, center.Y + dy);
+                        if (!Grid.InBounds(c))
+                        {
+                            continue;
+                        }
+
+                        tiles.Add(c);
+                        CombatantState? u = GetLivingUnitAt(c);
+                        if (u != null && u.Side != actor.Side && !unitIds.Contains(u.Id))
+                        {
+                            unitIds.Add(u.Id);
+                        }
+                    }
+                }
+
+                return;
+            }
+
+            tiles.Add(center);
+            CombatantState? unit = GetLivingUnitAt(center);
+            if (unit == null)
+            {
+                return;
+            }
+
+            bool wantsAlly = skill.TargetMode == ClassSkillTargetMode.SingleAlly || skill.TargetMode == ClassSkillTargetMode.Self;
+            if ((wantsAlly && unit.Side == actor.Side) || (!wantsAlly && unit.Side != actor.Side))
+            {
+                unitIds.Add(unit.Id);
+            }
+        }
+
+        public CombatActionResult ExecuteClassSkill(string actorId, string skillId, GridCoord targetCoord)
+        {
+            if (Phase != CombatPhase.Combat || Outcome != CombatOutcome.InProgress)
+            {
+                return new CombatActionResult(false, Phase == CombatPhase.Deployment ? "Finish pre-battle deployment first." : "Combat has ended.");
+            }
+
+            CombatantState? actor = CurrentActor;
+            if (actor == null || !string.Equals(actor.Id, actorId, StringComparison.Ordinal))
+            {
+                return new CombatActionResult(false, "Not this unit's turn.");
+            }
+
+            ClassSkillDefinition? skill = ClassSkillCatalog.GetById(skillId);
+            if (skill == null)
+            {
+                return new ClassSkillPreview(false, "Unknown class skill.", skillId ?? string.Empty, string.Empty, 0, 0, 0).CanExecute
+                    ? new CombatActionResult(false, "Unknown class skill.")
+                    : new CombatActionResult(false, "Unknown class skill.");
+            }
+
+            ClassSkillPreview preview = PreviewClassSkill(actor.Id, skill.SkillId, targetCoord);
+            if (!preview.CanExecute)
+            {
+                return new CombatActionResult(false, preview.Reason);
+            }
+
+            if (actor.Economy.UsesApForActions)
+            {
+                actor.Economy.SpendAp(skill.ApCost, lockMoveUndo: true);
+            }
+            else
+            {
+                actor.Economy.CommitSlot(skill.ApCost <= 2 ? CombatActionSlot.BonusAction : CombatActionSlot.MainAction, lockMoveUndo: true);
+            }
+
+            actor.Sp = Math.Max(0, actor.Sp - skill.SpCost);
+            if (skill.CooldownRounds > 0)
+            {
+                actor.SkillCooldowns[skill.SkillId] = skill.CooldownRounds;
+            }
+            actor.HasTriggeredIrreversibleEvent = true;
+
+            int totalDamage = 0;
+            int totalHealing = 0;
+            bool hitWeakness = false;
+            bool triggeredBreak = false;
+            string brokenTargetId = string.Empty;
+            bool interruptedTelegraph = false;
+            int shieldDamageDealt = 0;
+            List<string> loggedTargets = new List<string>(preview.AffectedUnitIds);
+            GridCoord resolvedCenter = skill.TargetMode == ClassSkillTargetMode.Self ? actor.Position : targetCoord;
+
+            DiceSpec? dice = !string.IsNullOrWhiteSpace(skill.EffectDice) && DiceSpec.TryParse(skill.EffectDice, out DiceSpec parsedDice)
+                ? parsedDice
+                : (DiceSpec?)null;
+
+            switch (skill.EffectKind)
+            {
+                case ClassSkillEffectKind.TauntBuff:
+                {
+                    actor.Conditions.Apply(CharConditionId.DefenseBonus, 1, skill.ConditionDuration, 0, canRecoverBySave: false, 0);
+                    actor.Conditions.Apply(CharConditionId.ShieldFromHits, 1, skill.ConditionDuration, 0, canRecoverBySave: false, 0);
+                    actor.IsGuarding = true;
+                    for (int i = 0; i < preview.AffectedUnitIds.Count; i++)
+                    {
+                        CombatantState? foe = GetCombatant(preview.AffectedUnitIds[i]);
+                        if (foe != null && foe.IsAlive)
+                        {
+                            foe.Conditions.Apply(CharConditionId.HinderedAttacks, 1, 2, 20, canRecoverBySave: true, 10);
+                        }
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.AllyWard:
+                {
+                    CombatantState? ally = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : actor;
+                    if (ally != null && ally.IsAlive)
+                    {
+                        if (string.Equals(skill.SkillId, "cleric_sanctuary_ward", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ally.Conditions.Apply(CharConditionId.ShieldFromHits, 1, skill.ConditionDuration, 0, canRecoverBySave: false, 0);
+                            ally.Conditions.Apply(CharConditionId.ShieldFromProjectiles, 1, skill.ConditionDuration, 0, canRecoverBySave: false, 0);
+                            ally.Conditions.Apply(CharConditionId.Regenerating, 2, skill.ConditionDuration, 0, canRecoverBySave: false, 0);
+                        }
+                        else
+                        {
+                            ally.Conditions.Apply(CharConditionId.DefenseBonus, 1, skill.ConditionDuration, 0, canRecoverBySave: false, 0);
+                            ally.Conditions.Apply(CharConditionId.ProtectionFromEvil, 1, skill.ConditionDuration, 0, canRecoverBySave: false, 0);
+                        }
+
+                        if (dice.HasValue)
+                        {
+                            int heal = Math.Max(1, dice.Value.Roll(Roller) + actor.DivineHealingBonus);
+                            int before = ally.Hp;
+                            ally.Hp = Math.Min(ally.MaxHp, ally.Hp + heal);
+                            int actual = Math.Max(0, ally.Hp - before);
+                            totalHealing += actual;
+                            actor.CombatHealingDone += actual;
+                        }
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.PurifyHeal:
+                {
+                    CombatantState? ally = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : actor;
+                    if (ally != null && ally.IsAlive)
+                    {
+                        ally.ExhaustionStacks = 0;
+                        ally.CurseStacks = 0;
+                        ally.Conditions.Remove(CharConditionId.Poisoned);
+                        ally.Conditions.Remove(CharConditionId.Diseased);
+                        ally.Conditions.Remove(CharConditionId.Cursed);
+                        ally.Conditions.Remove(CharConditionId.Burning);
+                        if (dice.HasValue)
+                        {
+                            int heal = Math.Max(1, dice.Value.Roll(Roller) + actor.DivineHealingBonus);
+                            int before = ally.Hp;
+                            ally.Hp = Math.Min(ally.MaxHp, ally.Hp + heal);
+                            int actual = Math.Max(0, ally.Hp - before);
+                            totalHealing += actual;
+                            actor.CombatHealingDone += actual;
+                        }
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.SmokeEvade:
+                {
+                    List<SurfaceChangeEvent> changes = new List<SurfaceChangeEvent>();
+                    for (int i = 0; i < preview.AffectedTiles.Count; i++)
+                    {
+                        GridCoord c = preview.AffectedTiles[i];
+                        if (Grid.TryGetCell(c.X, c.Y, out CombatGridCell? cell) && cell != null && !cell.IsBlocked)
+                        {
+                            cell.BaseSurface = SurfaceType.None;
+                            RecordSurfaceChange(cell, SurfaceType.SteamCloud, 2, "SmokeBomb", changes);
+                        }
+                    }
+                    NotifySurfaceChanges(changes);
+                    actor.Conditions.Apply(CharConditionId.Invisible, 1, Math.Max(1, skill.ConditionDuration), 0, canRecoverBySave: false, 0);
+                    break;
+                }
+
+                case ClassSkillEffectKind.MarkWeakness:
+                {
+                    CombatantState? target = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : null;
+                    if (target != null && target.IsAlive)
+                    {
+                        for (int w = 0; w < target.Weaknesses.Count; w++)
+                        {
+                            target.RevealWeakness(target.Weaknesses[w]);
+                        }
+
+                        target.Conditions.Apply(CharConditionId.HinderedDefense, 1, Math.Max(1, skill.ConditionDuration), 20, canRecoverBySave: true, 10);
+                        if (dice.HasValue)
+                        {
+                            int raw = Math.Max(1, dice.Value.Roll(Roller));
+                            totalDamage += ApplyWeaknessBreakAndDamage(
+                                actor,
+                                target,
+                                raw,
+                                skill.DamageTag,
+                                1,
+                                skill.ShieldDamageBonus,
+                                ref hitWeakness,
+                                ref triggeredBreak,
+                                ref brokenTargetId,
+                                ref interruptedTelegraph,
+                                ref shieldDamageDealt);
+                        }
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.StrikeKnockback:
+                {
+                    CombatantState? target = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : null;
+                    if (target != null && target.IsAlive)
+                    {
+                        int raw = dice.HasValue ? Math.Max(1, dice.Value.Roll(Roller) + Math.Max(0, actor.DamageBonus)) : 4;
+                        int dx = Math.Sign(target.Position.X - actor.Position.X);
+                        int dy = Math.Sign(target.Position.Y - actor.Position.Y);
+                        GridCoord knockDest = new GridCoord(target.Position.X + dx, target.Position.Y + dy);
+                        bool blocked = !Grid.InBounds(knockDest) ||
+                                       !Grid.IsWalkable(knockDest.X, knockDest.Y) ||
+                                       GetLivingUnitAt(knockDest, excludeId: target.Id) != null;
+
+                        int extraShield = skill.ShieldDamageBonus + (blocked ? 1 : 0);
+                        if (blocked)
+                        {
+                            raw += Math.Max(1, DiceSpec.Parse("1d4").Roll(Roller));
+                        }
+                        else
+                        {
+                            target.Position = knockDest;
+                        }
+
+                        if (target.HasActiveTelegraph)
+                        {
+                            target.ClearTelegraph();
+                            interruptedTelegraph = true;
+                        }
+
+                        totalDamage += ApplyWeaknessBreakAndDamage(
+                            actor,
+                            target,
+                            raw,
+                            skill.DamageTag,
+                            1,
+                            extraShield,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.HolySmite:
+                {
+                    CombatantState? target = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : null;
+                    if (target != null && target.IsAlive)
+                    {
+                        int raw = dice.HasValue ? Math.Max(1, dice.Value.Roll(Roller) + Math.Max(0, actor.DamageBonus)) : 6;
+                        if (target.IsEvil || target.IsUndead)
+                        {
+                            raw = Math.Max(1, (int)Math.Round(raw * 1.5, MidpointRounding.AwayFromZero));
+                        }
+                        int extra = (target.IsEvil || target.IsUndead) ? skill.ShieldDamageBonus : 0;
+                        totalDamage += ApplyWeaknessBreakAndDamage(
+                            actor,
+                            target,
+                            raw,
+                            skill.DamageTag,
+                            1,
+                            extra,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.TurnUndead:
+                {
+                    for (int i = 0; i < preview.AffectedUnitIds.Count; i++)
+                    {
+                        CombatantState? target = GetCombatant(preview.AffectedUnitIds[i]);
+                        if (target == null || !target.IsAlive)
+                        {
+                            continue;
+                        }
+
+                        if (!target.IsUndead && !target.IsEvil)
+                        {
+                            continue;
+                        }
+
+                        int raw = target.IsUndead
+                            ? (dice.HasValue ? Math.Max(1, dice.Value.Roll(Roller) + actor.DivineHealingBonus) : 8)
+                            : Math.Max(1, DiceSpec.Parse("1d6").Roll(Roller));
+                        int extra = target.IsUndead ? skill.ShieldDamageBonus : 0;
+                        totalDamage += ApplyWeaknessBreakAndDamage(
+                            actor,
+                            target,
+                            raw,
+                            skill.DamageTag,
+                            1,
+                            extra,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
+
+                        if (target.IsAlive && target.IsUndead)
+                        {
+                            int saveChance = Math.Clamp(target.MagicResistance + (target.Saves.Count > 4 ? target.Saves[4] : 0) - actor.SpellHitDcBonusPct, 5, 85);
+                            if (Roller.NextInt(1, 101) > saveChance)
+                            {
+                                target.Conditions.Apply(CharConditionId.RunsAway, 1, Math.Max(1, skill.ConditionDuration), 25, canRecoverBySave: true, 15);
+                                if (target.HasActiveTelegraph)
+                                {
+                                    target.ClearTelegraph();
+                                    interruptedTelegraph = true;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.FrostControl:
+                {
+                    CombatantState? target = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : null;
+                    if (target != null && target.IsAlive)
+                    {
+                        int raw = dice.HasValue ? Math.Max(1, dice.Value.Roll(Roller) + actor.ArcaneSpellPowerBonus) : 6;
+                        totalDamage += ApplyWeaknessBreakAndDamage(
+                            actor,
+                            target,
+                            raw,
+                            skill.DamageTag,
+                            1,
+                            0,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
+                        if (target.IsAlive && skill.AppliedCondition.HasValue)
+                        {
+                            target.Conditions.Apply(skill.AppliedCondition.Value, 1, Math.Max(1, skill.ConditionDuration), 25, canRecoverBySave: true, 10);
+                        }
+                    }
+
+                    totalDamage += ApplyElementToTiles(new[] { resolvedCenter }, "Cold", skill.SkillId, spell: null, casterId: actor.Id);
+                    if (Grid.TryGetCell(resolvedCenter.X, resolvedCenter.Y, out CombatGridCell? iceCell) &&
+                        iceCell != null &&
+                        !iceCell.IsBlocked &&
+                        iceCell.Surface == SurfaceType.None)
+                    {
+                        List<SurfaceChangeEvent> iceChanges = new List<SurfaceChangeEvent>();
+                        RecordSurfaceChange(iceCell, SurfaceType.Ice, 3, "FrostLance", iceChanges);
+                        NotifySurfaceChanges(iceChanges);
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.ArcLightning:
+                {
+                    CombatantState? primary = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : null;
+                    if (primary != null && primary.IsAlive)
+                    {
+                        int raw = dice.HasValue ? Math.Max(1, dice.Value.Roll(Roller) + actor.ArcaneSpellPowerBonus) : 7;
+                        totalDamage += ApplyWeaknessBreakAndDamage(
+                            actor,
+                            primary,
+                            raw,
+                            skill.DamageTag,
+                            1,
+                            0,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
+
+                        // Arc to 1 nearby enemy within Chebyshev distance 2 of primary
+                        CombatantState? chainTarget = null;
+                        int bestDist = int.MaxValue;
+                        for (int i = 0; i < _combatants.Count; i++)
+                        {
+                            CombatantState c = _combatants[i];
+                            if (!c.IsAlive || c.Side == actor.Side || c.Id == primary.Id)
+                            {
+                                continue;
+                            }
+
+                            int d = c.Position.ChebyshevDistance(primary.Position);
+                            if (d <= 2 && d < bestDist)
+                            {
+                                bestDist = d;
+                                chainTarget = c;
+                            }
+                        }
+
+                        if (chainTarget != null)
+                        {
+                            loggedTargets.Add(chainTarget.Id);
+                            int arcRaw = Math.Max(1, DiceSpec.Parse("1d6").Roll(Roller));
+                            totalDamage += ApplyWeaknessBreakAndDamage(
+                                actor,
+                                chainTarget,
+                                arcRaw,
+                                CombatDamageTag.Electric,
+                                1,
+                                0,
+                                ref hitWeakness,
+                                ref triggeredBreak,
+                                ref brokenTargetId,
+                                ref interruptedTelegraph,
+                                ref shieldDamageDealt);
+                        }
+                    }
+
+                    totalDamage += ApplyElementToTiles(new[] { resolvedCenter }, "Electric", skill.SkillId, spell: null, casterId: actor.Id);
+                    break;
+                }
+
+                case ClassSkillEffectKind.ArcaneDispel:
+                {
+                    CombatantState? target = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : null;
+                    if (target != null && target.IsAlive)
+                    {
+                        target.Conditions.Remove(CharConditionId.DefenseBonus);
+                        target.Conditions.Remove(CharConditionId.AttackBonus);
+                        target.Conditions.Remove(CharConditionId.ShieldFromHits);
+                        target.Conditions.Remove(CharConditionId.ShieldFromProjectiles);
+                        target.Conditions.Remove(CharConditionId.MagicAura);
+                        target.Conditions.Remove(CharConditionId.Speedy);
+                        target.Conditions.Remove(CharConditionId.Strong);
+                        target.Conditions.Remove(CharConditionId.ProtectionFromEvil);
+                        target.IsGuarding = false;
+
+                        int raw = dice.HasValue ? Math.Max(1, dice.Value.Roll(Roller) + actor.ArcaneSpellPowerBonus) : 5;
+                        totalDamage += ApplyWeaknessBreakAndDamage(
+                            actor,
+                            target,
+                            raw,
+                            skill.DamageTag,
+                            1,
+                            skill.ShieldDamageBonus,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.SneakBackstab:
+                {
+                    CombatantState? target = preview.AffectedUnitIds.Count > 0 ? GetCombatant(preview.AffectedUnitIds[0]) : null;
+                    if (target != null && target.IsAlive)
+                    {
+                        bool hasOpenings = IsFlanking(actor.Id, target.Id) ||
+                                           target.IsBroken ||
+                                           target.IsProne ||
+                                           target.Conditions.Has(CharConditionId.Slow) ||
+                                           target.Conditions.Has(CharConditionId.Helpless) ||
+                                           actor.Conditions.Has(CharConditionId.Invisible);
+                        DiceSpec backstabSpec = dice ?? DiceSpec.Parse("2d6+3");
+                        AttackOutcome outcome = CombatRules.ResolveMeleeAttack(
+                            Roller,
+                            backstabSpec,
+                            attackerToHit: actor.EffectiveToHit + (hasOpenings ? 15 : 0),
+                            attackerDamageBonus: Math.Max(0, actor.DamageBonus),
+                            defenderAc: target.EffectiveAc,
+                            isFlanking: hasOpenings,
+                            equippedWeaponBonus: 0,
+                            defenderIsEvil: target.IsEvil,
+                            attackerConditions: actor.Conditions,
+                            defenderConditions: target.Conditions,
+                            mode: Mode,
+                            attackerCritBonusPct: actor.CritBonusPct + (hasOpenings ? 15 : 0),
+                            advantageState: hasOpenings ? RollAdvantageState.Advantage : RollAdvantageState.Normal);
+                        if (outcome.DamageDealt > 0)
+                        {
+                            int strip = outcome.Kind == AttackOutcomeKind.CriticalHit ? 2 : 1;
+                            totalDamage += ApplyWeaknessBreakAndDamage(
+                                actor,
+                                target,
+                                outcome.DamageDealt,
+                                skill.DamageTag,
+                                strip,
+                                0,
+                                ref hitWeakness,
+                                ref triggeredBreak,
+                                ref brokenTargetId,
+                                ref interruptedTelegraph,
+                                ref shieldDamageDealt);
+                        }
+                    }
+                    break;
+                }
+
+                case ClassSkillEffectKind.PinningShot:
+                case ClassSkillEffectKind.PoisonStrike:
+                case ClassSkillEffectKind.AoeStrike:
+                default:
+                {
+                    for (int i = 0; i < preview.AffectedUnitIds.Count; i++)
+                    {
+                        CombatantState? target = GetCombatant(preview.AffectedUnitIds[i]);
+                        if (target == null || !target.IsAlive)
+                        {
+                            continue;
+                        }
+
+                        int raw = dice.HasValue
+                            ? Math.Max(1, dice.Value.Roll(Roller) + (skill.MaxRange <= 1 ? Math.Max(0, actor.DamageBonus) : 0))
+                            : 5;
+                        totalDamage += ApplyWeaknessBreakAndDamage(
+                            actor,
+                            target,
+                            raw,
+                            skill.DamageTag,
+                            1,
+                            skill.ShieldDamageBonus,
+                            ref hitWeakness,
+                            ref triggeredBreak,
+                            ref brokenTargetId,
+                            ref interruptedTelegraph,
+                            ref shieldDamageDealt);
+
+                        if (target.IsAlive && skill.AppliedCondition.HasValue)
+                        {
+                            int mag = skill.AppliedCondition.Value == CharConditionId.Poisoned ? 2 : 1;
+                            target.Conditions.Apply(
+                                skill.AppliedCondition.Value,
+                                magnitude: mag,
+                                turnsRemaining: Math.Max(1, skill.ConditionDuration),
+                                baseRecoveryChancePercent: 25,
+                                canRecoverBySave: true,
+                                escalationStepPercent: 10);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            string msg = $"{actor.Name} uses {skill.Name} ({skill.ApCost} AP" +
+                         (skill.SpCost > 0 ? $", {skill.SpCost} SP" : string.Empty) +
+                         $"): {totalDamage} dmg, {totalHealing} heal.";
+            AppendLog(actor.Id, actor.Name, "ClassSkill", msg, loggedTargets, damageDealt: totalDamage, healingDone: totalHealing);
+            CheckOutcome();
+
+            return new CombatActionResult(
+                true,
+                msg,
+                damageDealt: totalDamage,
+                healingDone: totalHealing,
+                apSpent: skill.ApCost,
+                hitWeakness: hitWeakness,
+                triggeredBreak: triggeredBreak,
+                brokenTargetId: brokenTargetId,
+                interruptedTelegraph: interruptedTelegraph,
+                shieldDamageDealt: shieldDamageDealt);
         }
 
         public const int MinSpellPowerLevel = 1;
@@ -4725,6 +5714,26 @@ namespace RealmzCore.Combat
             if (actor == null)
             {
                 return;
+            }
+
+            actor.TickSkillCooldowns();
+            if (actor.IsBroken)
+            {
+                if (actor.BrokenRoundsRemaining > 0)
+                {
+                    actor.BrokenRoundsRemaining--;
+                }
+                else
+                {
+                    actor.ResetShields();
+                    actor.Conditions.Remove(CharConditionId.Helpless);
+                    AppendLog(
+                        actor.Id,
+                        actor.Name,
+                        "ShieldRecover",
+                        $"{actor.Name} recovers from Shield Break ({actor.CurrentShields}/{actor.MaxShields} shields).",
+                        new[] { actor.Id });
+                }
             }
 
             actor.Economy.ResetSplitMpApTurn(

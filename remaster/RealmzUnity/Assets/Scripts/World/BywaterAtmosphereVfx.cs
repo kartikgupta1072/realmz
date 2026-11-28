@@ -29,6 +29,8 @@ namespace Realmz.World
         private readonly ParticleSystem[] _emberEmitters = new ParticleSystem[EmberPoolSize];
         private ParticleSystem _rainEmitter;
         private ParticleSystem _rainSplashEmitter;
+        private ParticleSystem _sunshaftMotesEmitter;
+        private ParticleSystem _fireflyEmitter;
 
         private readonly List<AnchorEntry> _lightAnchors = new List<AnchorEntry>(64);
         private readonly List<Vector3> _selectedEmberPositions = new List<Vector3>(EmberPoolSize);
@@ -42,6 +44,9 @@ namespace Realmz.World
         private Material _rainMaterial;
         private Texture2D _rainSplashTexture;
         private Material _rainSplashMaterial;
+        private Texture2D _sunshaftMoteTexture;
+        private Material _sunshaftMoteMaterial;
+        private Material _fireflyMaterial;
 
         private bool _poolsInitialized;
         private bool _isDungeon;
@@ -60,6 +65,8 @@ namespace Realmz.World
         public int ActiveEmberEmitterCount { get; private set; }
         public bool IsRainActive { get; private set; }
         public bool IsRainSplashActive => _rainSplashEmitter != null && _rainSplashEmitter.emission.enabled && _isRaining && !_isDungeon;
+        public bool IsSunshaftMotesActive => _sunshaftMotesEmitter != null && _sunshaftMotesEmitter.emission.enabled && !_isDungeon && !_isRaining && _nightFactor < 0.45f;
+        public bool IsFirefliesActive => _fireflyEmitter != null && _fireflyEmitter.emission.enabled && !_isDungeon && !_isRaining && _nightFactor >= 0.35f;
         public float WindScale => _windScale;
         public int MaxRainParticles => RainMaxParticles;
 
@@ -124,6 +131,14 @@ namespace Realmz.World
             _rainSplashMaterial = null;
             DestroyResource(_rainSplashTexture);
             _rainSplashTexture = null;
+
+            DestroyResource(_sunshaftMoteMaterial);
+            _sunshaftMoteMaterial = null;
+            DestroyResource(_sunshaftMoteTexture);
+            _sunshaftMoteTexture = null;
+
+            DestroyResource(_fireflyMaterial);
+            _fireflyMaterial = null;
         }
 
         public void ConfigureFromWorldData(CartographyWorldData data, bool isDungeon)
@@ -173,6 +188,7 @@ namespace Realmz.World
             RefreshEmberSelection();
             ApplyWeatherState();
             RefreshSmokeVisibilityAndTint();
+            RefreshSunshaftMotesState();
         }
 
         public void UpdateFogAndNightState(byte[] fogStates, int width, int height, bool enableFog, float nightFactor)
@@ -184,6 +200,7 @@ namespace Realmz.World
             _fogStates = _fogEnabled ? fogStates : null;
             _nightFactor = Mathf.Clamp01(nightFactor);
             RefreshSmokeVisibilityAndTint();
+            RefreshSunshaftMotesState();
         }
 
         private void RefreshSmokeVisibilityAndTint()
@@ -248,6 +265,16 @@ namespace Realmz.World
                 _rainSplashEmitter.transform.position = new Vector3(worldPos.x, worldPos.y + 0.05f, worldPos.z);
             }
 
+            if (_sunshaftMotesEmitter != null)
+            {
+                _sunshaftMotesEmitter.transform.position = new Vector3(worldPos.x, worldPos.y + 3.2f, worldPos.z);
+            }
+
+            if (_fireflyEmitter != null)
+            {
+                _fireflyEmitter.transform.position = new Vector3(worldPos.x, worldPos.y + 1.35f, worldPos.z);
+            }
+
             RefreshEmberSelection();
         }
 
@@ -288,6 +315,8 @@ namespace Realmz.World
 
             _rainEmitter = CreateRainEmitter();
             _rainSplashEmitter = CreateRainSplashEmitter();
+            _sunshaftMotesEmitter = CreateSunshaftMotesEmitter();
+            _fireflyEmitter = CreateFireflyEmitter();
             _poolsInitialized = true;
         }
 
@@ -440,6 +469,75 @@ namespace Realmz.World
                 {
                     splashEmission.enabled = false;
                     _rainSplashEmitter.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                }
+            }
+
+            RefreshSunshaftMotesState();
+        }
+
+        private void RefreshSunshaftMotesState()
+        {
+            if (_sunshaftMotesEmitter == null)
+            {
+                return;
+            }
+
+            float dayStrength = 1f - Mathf.Clamp01(_nightFactor / 0.45f);
+            bool shouldEmit = !_isDungeon && !_isRaining && dayStrength > 0.02f;
+
+            ParticleSystem.EmissionModule emission = _sunshaftMotesEmitter.emission;
+            if (shouldEmit)
+            {
+                ParticleSystem.MainModule main = _sunshaftMotesEmitter.main;
+                main.startColor = new ParticleSystem.MinMaxGradient(
+                    new Color(1.0f, 0.90f, 0.64f, 0.20f * dayStrength),
+                    new Color(1.0f, 0.80f, 0.44f, 0.14f * dayStrength));
+
+                emission.enabled = true;
+                emission.rateOverTime = 5.5f * dayStrength;
+                if (!_sunshaftMotesEmitter.isPlaying)
+                {
+                    _sunshaftMotesEmitter.Play();
+                }
+            }
+            else
+            {
+                emission.enabled = false;
+                if (_sunshaftMotesEmitter.isPlaying || _sunshaftMotesEmitter.particleCount > 0)
+                {
+                    _sunshaftMotesEmitter.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                }
+            }
+
+            RefreshFirefliesState();
+        }
+
+        private void RefreshFirefliesState()
+        {
+            if (_fireflyEmitter == null)
+            {
+                return;
+            }
+
+            float duskNightStrength = Mathf.InverseLerp(0.35f, 0.85f, _nightFactor);
+            bool shouldEmit = !_isDungeon && !_isRaining && _nightFactor >= 0.35f;
+
+            ParticleSystem.EmissionModule emission = _fireflyEmitter.emission;
+            if (shouldEmit)
+            {
+                emission.enabled = true;
+                emission.rateOverTime = Mathf.Lerp(2.5f, 5.5f, duskNightStrength);
+                if (!_fireflyEmitter.isPlaying)
+                {
+                    _fireflyEmitter.Play();
+                }
+            }
+            else
+            {
+                emission.enabled = false;
+                if (_fireflyEmitter.isPlaying || _fireflyEmitter.particleCount > 0)
+                {
+                    _fireflyEmitter.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
                 }
             }
         }
@@ -735,6 +833,149 @@ namespace Realmz.World
             return ps;
         }
 
+        private ParticleSystem CreateSunshaftMotesEmitter()
+        {
+            GameObject go = new GameObject("SunshaftMotes");
+            go.transform.SetParent(transform, false);
+            go.transform.position = new Vector3(0f, 3.2f, 0f);
+
+            ParticleSystem ps = go.AddComponent<ParticleSystem>();
+            ParticleSystem.MainModule main = ps.main;
+            main.playOnAwake = false;
+            main.loop = true;
+            main.maxParticles = 32;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+            main.startLifetime = new ParticleSystem.MinMaxCurve(4.5f, 7.0f);
+            main.startSpeed = 0f;
+            main.startSize = new ParticleSystem.MinMaxCurve(0.18f, 0.36f);
+            main.startColor = new ParticleSystem.MinMaxGradient(
+                new Color(1.0f, 0.90f, 0.64f, 0.20f),
+                new Color(1.0f, 0.80f, 0.44f, 0.14f));
+            main.gravityModifier = 0f;
+
+            ParticleSystem.EmissionModule emission = ps.emission;
+            emission.enabled = false;
+            emission.rateOverTime = 5.5f;
+
+            ParticleSystem.ShapeModule shape = ps.shape;
+            shape.enabled = true;
+            shape.shapeType = ParticleSystemShapeType.Box;
+            shape.scale = new Vector3(18f, 5.5f, 16f);
+
+            ParticleSystem.VelocityOverLifetimeModule vel = ps.velocityOverLifetime;
+            vel.enabled = true;
+            vel.space = ParticleSystemSimulationSpace.World;
+            vel.x = new ParticleSystem.MinMaxCurve(0.42f, 0.68f);
+            vel.y = new ParticleSystem.MinMaxCurve(-0.38f, -0.20f);
+            vel.z = new ParticleSystem.MinMaxCurve(0.14f, 0.28f);
+
+            ParticleSystem.NoiseModule noise = ps.noise;
+            noise.enabled = true;
+            noise.separateAxes = false;
+            noise.quality = ParticleSystemNoiseQuality.Medium;
+            noise.strength = 0.14f;
+            noise.frequency = 0.35f;
+            noise.scrollSpeed = 0.20f;
+
+            ParticleSystem.ColorOverLifetimeModule colorLife = ps.colorOverLifetime;
+            colorLife.enabled = true;
+            Gradient grad = new Gradient();
+            grad.SetKeys(
+                new[]
+                {
+                    new GradientColorKey(new Color(1.0f, 0.92f, 0.68f), 0f),
+                    new GradientColorKey(new Color(1.0f, 0.84f, 0.50f), 1f)
+                },
+                new[]
+                {
+                    new GradientAlphaKey(0f, 0f),
+                    new GradientAlphaKey(1f, 0.24f),
+                    new GradientAlphaKey(0.85f, 0.72f),
+                    new GradientAlphaKey(0f, 1f)
+                });
+            colorLife.color = new ParticleSystem.MinMaxGradient(grad);
+
+            ParticleSystemRenderer renderer = go.GetComponent<ParticleSystemRenderer>();
+            renderer.renderMode = ParticleSystemRenderMode.Billboard;
+            renderer.shadowCastingMode = ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+            renderer.sharedMaterial = _sunshaftMoteMaterial;
+
+            return ps;
+        }
+
+        private ParticleSystem CreateFireflyEmitter()
+        {
+            GameObject go = new GameObject("DuskFireflies");
+            go.transform.SetParent(transform, false);
+            go.transform.position = new Vector3(0f, 1.35f, 0f);
+
+            ParticleSystem ps = go.AddComponent<ParticleSystem>();
+            ParticleSystem.MainModule main = ps.main;
+            main.playOnAwake = false;
+            main.loop = true;
+            main.maxParticles = 24;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+            main.startLifetime = new ParticleSystem.MinMaxCurve(3.4f, 5.4f);
+            main.startSpeed = 0f;
+            main.startSize = new ParticleSystem.MinMaxCurve(0.11f, 0.20f);
+            main.startColor = new ParticleSystem.MinMaxGradient(
+                new Color(1.0f, 0.88f, 0.36f, 0.88f),
+                new Color(0.84f, 1.0f, 0.44f, 0.78f));
+            main.gravityModifier = 0f;
+
+            ParticleSystem.EmissionModule emission = ps.emission;
+            emission.enabled = false;
+            emission.rateOverTime = 4.5f;
+
+            ParticleSystem.ShapeModule shape = ps.shape;
+            shape.enabled = true;
+            shape.shapeType = ParticleSystemShapeType.Box;
+            shape.scale = new Vector3(16f, 1.8f, 14f);
+
+            ParticleSystem.VelocityOverLifetimeModule vel = ps.velocityOverLifetime;
+            vel.enabled = true;
+            vel.space = ParticleSystemSimulationSpace.World;
+            vel.x = new ParticleSystem.MinMaxCurve(-0.18f, 0.18f);
+            vel.y = new ParticleSystem.MinMaxCurve(0.04f, 0.16f);
+            vel.z = new ParticleSystem.MinMaxCurve(-0.16f, 0.16f);
+
+            ParticleSystem.NoiseModule noise = ps.noise;
+            noise.enabled = true;
+            noise.separateAxes = false;
+            noise.quality = ParticleSystemNoiseQuality.Medium;
+            noise.strength = 0.28f;
+            noise.frequency = 0.72f;
+            noise.scrollSpeed = 0.42f;
+
+            ParticleSystem.ColorOverLifetimeModule colorLife = ps.colorOverLifetime;
+            colorLife.enabled = true;
+            Gradient grad = new Gradient();
+            grad.SetKeys(
+                new[]
+                {
+                    new GradientColorKey(new Color(1.0f, 0.90f, 0.42f), 0f),
+                    new GradientColorKey(new Color(0.92f, 0.98f, 0.50f), 1f)
+                },
+                new[]
+                {
+                    new GradientAlphaKey(0f, 0f),
+                    new GradientAlphaKey(0.95f, 0.25f),
+                    new GradientAlphaKey(0.25f, 0.55f),
+                    new GradientAlphaKey(0.90f, 0.78f),
+                    new GradientAlphaKey(0f, 1f)
+                });
+            colorLife.color = new ParticleSystem.MinMaxGradient(grad);
+
+            ParticleSystemRenderer renderer = go.GetComponent<ParticleSystemRenderer>();
+            renderer.renderMode = ParticleSystemRenderMode.Billboard;
+            renderer.shadowCastingMode = ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+            renderer.sharedMaterial = _fireflyMaterial;
+
+            return ps;
+        }
+
         private void EnsureMaterials()
         {
             if (_smokePixelTexture == null)
@@ -776,6 +1017,52 @@ namespace Realmz.World
             {
                 _rainSplashMaterial = CreateParticleMaterial("RuntimeRainSplashVfx_Mat", _rainSplashTexture, additive: false);
             }
+
+            if (_sunshaftMoteTexture == null)
+            {
+                _sunshaftMoteTexture = CreateSunshaftMoteTexture();
+            }
+
+            if (_sunshaftMoteMaterial == null)
+            {
+                _sunshaftMoteMaterial = CreateParticleMaterial("RuntimeSunshaftMotesVfx_Mat", _sunshaftMoteTexture, additive: true);
+            }
+
+            if (_fireflyMaterial == null)
+            {
+                _fireflyMaterial = CreateParticleMaterial("RuntimeFireflyVfx_Mat", _sunshaftMoteTexture, additive: true);
+            }
+        }
+
+        private static Texture2D CreateSunshaftMoteTexture()
+        {
+            const int size = 12;
+            Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                filterMode = FilterMode.Bilinear,
+                wrapMode = TextureWrapMode.Clamp,
+                hideFlags = HideFlags.HideAndDontSave
+            };
+
+            Color32[] pixels = new Color32[size * size];
+            float half = (size - 1) * 0.5f;
+            float invHalf = 1f / Mathf.Max(1f, half);
+            for (int y = 0; y < size; y++)
+            {
+                float dy = (y - half) * invHalf;
+                for (int x = 0; x < size; x++)
+                {
+                    float dx = (x - half) * invHalf;
+                    float dist = Mathf.Sqrt(dx * dx + dy * dy);
+                    float falloff = Mathf.Clamp01(1f - dist);
+                    float alpha = falloff * falloff;
+                    pixels[y * size + x] = new Color(1f, 1f, 1f, alpha);
+                }
+            }
+
+            tex.SetPixels32(pixels);
+            tex.Apply(false, true);
+            return tex;
         }
 
         private static Material CreateParticleMaterial(string matName, Texture2D tex, bool additive)

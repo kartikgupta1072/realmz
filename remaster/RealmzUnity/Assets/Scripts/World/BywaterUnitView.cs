@@ -43,6 +43,10 @@ namespace Realmz.World
         private static readonly Color HealFlashEmerald = new Color(0.45f, 1.0f, 0.66f, 1.0f);
         private static readonly Color HitFlashEmissionGold = new Color(1.0f, 0.92f, 0.55f, 1.0f);
         private static readonly Color HealFlashEmissionEmerald = new Color(0.28f, 0.96f, 0.56f, 1.0f);
+        private static readonly Color ShieldBreakFlashTint = new Color(1.0f, 0.96f, 0.78f, 1.0f);
+        private static readonly Color ShieldBreakFlashEmission = new Color(1.0f, 0.90f, 0.45f, 1.0f);
+        private static readonly Color WeaknessFlashTint = new Color(1.0f, 0.88f, 0.35f, 1.0f);
+        private static readonly Color WeaknessFlashEmission = new Color(1.0f, 0.82f, 0.22f, 1.0f);
         private static readonly Color HpDamageTrailColor = new Color(1.0f, 0.92f, 0.56f, 0.95f);
         private static readonly Color DeadSpriteTint = new Color(0.56f, 0.52f, 0.50f, 0.86f);
         private static readonly Color AllyHpBlue = new Color(0.220f, 0.741f, 0.973f, 1f);      // #38BDF8
@@ -82,6 +86,10 @@ namespace Realmz.World
         private Image _spFill;
         private TextMeshProUGUI _statusBadgeLabel;
         private Image _statusBadgeIcon;
+        private GameObject _breakWeaknessRoot;
+        private RectTransform _breakWeaknessRect;
+        private Image _breakWeaknessBorder;
+        private TextMeshProUGUI _breakWeaknessLabel;
 
         private MaterialPropertyBlock _ringPropBlock;
         private MaterialPropertyBlock _spritePropBlock;
@@ -128,6 +136,9 @@ namespace Realmz.World
         private float _scalePunchTimer;
         private float _scalePunchDuration;
         private float _scalePunchPeak = 1f;
+        private float _recoilShakeTimer;
+        private float _recoilShakeDuration;
+        private float _recoilShakeAmplitude;
         private Color _activeFlashTint = HitFlashGoldWhite;
         private Color _activeFlashEmission = HitFlashEmissionGold;
         private Coroutine _moveCoroutine;
@@ -341,6 +352,15 @@ namespace Realmz.World
             }
         }
 
+        public void PrewarmHierarchy(TMP_FontAsset font)
+        {
+            if (font != null)
+            {
+                _font = font;
+            }
+            EnsureHierarchy();
+        }
+
         public void Configure(
             string unitId,
             string displayName,
@@ -393,6 +413,9 @@ namespace Realmz.World
             _scalePunchTimer = 0f;
             _scalePunchDuration = 0f;
             _scalePunchPeak = 1f;
+            _recoilShakeTimer = 0f;
+            _recoilShakeDuration = 0f;
+            _recoilShakeAmplitude = 0f;
             _activeFlashTint = HitFlashGoldWhite;
             _activeFlashEmission = HitFlashEmissionGold;
 
@@ -463,12 +486,24 @@ namespace Realmz.World
                 _nameLabel.font = _font;
                 _detailLabel.font = _font;
                 _statusBadgeLabel.font = _font;
+                if (_breakWeaknessLabel != null)
+                {
+                    _breakWeaknessLabel.font = _font;
+                }
             }
 
             _nameLabel.text = displayName ?? string.Empty;
             _detailLabel.text = string.Empty;
             _detailLabel.gameObject.SetActive(false);
             _statusBadgeLabel.gameObject.SetActive(false);
+            if (_breakWeaknessLabel != null)
+            {
+                _breakWeaknessLabel.text = string.Empty;
+            }
+            if (_breakWeaknessRoot != null)
+            {
+                _breakWeaknessRoot.SetActive(false);
+            }
             if (_statusBadgeIcon != null)
             {
                 _statusBadgeIcon.sprite = null;
@@ -499,6 +534,120 @@ namespace Realmz.World
             bool shouldShow = _showHud && _isAlive && _nameplateVisible;
             _expandedNameplateRoot.SetActive(shouldShow);
             _worldHudCanvas.gameObject.SetActive(shouldShow);
+        }
+
+        public void SetBreakAndWeaknessState(
+            int currentShields,
+            int maxShields,
+            bool isBroken,
+            IReadOnlyList<string> discoveredWeaknessTags,
+            int totalWeaknessCount,
+            string telegraphedSkillName)
+        {
+            EnsureHierarchy();
+            if (_breakWeaknessRoot == null || _breakWeaknessLabel == null)
+            {
+                return;
+            }
+
+            bool showForUnit = _isAlive && (!_isAlly || maxShields > 0 || isBroken);
+            if (!showForUnit)
+            {
+                _breakWeaknessLabel.text = string.Empty;
+                _breakWeaknessRoot.SetActive(false);
+                LayoutStatusBadge();
+                return;
+            }
+
+            System.Text.StringBuilder line1 = new System.Text.StringBuilder(48);
+            if (isBroken)
+            {
+                line1.Append("<color=#FF5A36>BROKEN!</color>");
+            }
+            else if (maxShields > 0)
+            {
+                line1.Append("<color=#F4C554>SHD ");
+                line1.Append(Mathf.Max(0, currentShields));
+                line1.Append('/');
+                line1.Append(maxShields);
+                line1.Append("</color>");
+
+                int discoveredCount = discoveredWeaknessTags != null ? discoveredWeaknessTags.Count : 0;
+                if (discoveredCount > 0 || totalWeaknessCount > 0)
+                {
+                    line1.Append(" | <color=#B8E4FF>");
+                    int appended = 0;
+                    if (discoveredWeaknessTags != null)
+                    {
+                        for (int i = 0; i < discoveredWeaknessTags.Count; i++)
+                        {
+                            string tag = discoveredWeaknessTags[i];
+                            if (string.IsNullOrWhiteSpace(tag))
+                            {
+                                continue;
+                            }
+
+                            if (appended > 0)
+                            {
+                                line1.Append(", ");
+                            }
+                            line1.Append(tag.Trim());
+                            appended++;
+                        }
+                    }
+
+                    if (totalWeaknessCount > appended)
+                    {
+                        if (appended > 0)
+                        {
+                            line1.Append(", ?");
+                        }
+                        else
+                        {
+                            line1.Append('?');
+                        }
+                    }
+                    line1.Append("</color>");
+                }
+            }
+
+            bool hasTelegraph = !string.IsNullOrWhiteSpace(telegraphedSkillName);
+            bool twoLines = hasTelegraph && line1.Length > 0;
+            if (hasTelegraph)
+            {
+                if (twoLines)
+                {
+                    line1.Append('\n');
+                }
+                line1.Append("<color=#FF6B4A>! ");
+                line1.Append(telegraphedSkillName.Trim());
+                line1.Append("</color>");
+            }
+
+            if (line1.Length == 0)
+            {
+                _breakWeaknessLabel.text = string.Empty;
+                _breakWeaknessRoot.SetActive(false);
+                LayoutStatusBadge();
+                return;
+            }
+
+            if (_breakWeaknessRect != null)
+            {
+                _breakWeaknessRect.sizeDelta = twoLines ? new Vector2(224f, 40f) : new Vector2(216f, 24f);
+                _breakWeaknessRect.anchoredPosition = twoLines ? new Vector2(0f, 54f) : new Vector2(0f, 46f);
+            }
+
+            if (_breakWeaknessBorder != null)
+            {
+                _breakWeaknessBorder.color = (isBroken || hasTelegraph)
+                    ? new Color(0.95f, 0.34f, 0.22f, 0.98f)
+                    : new Color(0.84f, 0.65f, 0.28f, 0.95f);
+            }
+
+            _breakWeaknessLabel.text = line1.ToString();
+            _breakWeaknessRoot.SetActive(true);
+            LayoutStatusBadge();
         }
 
         public static void ResolveNameplateStagger(IReadOnlyList<BywaterUnitView> views, Camera cam)
@@ -660,6 +809,22 @@ namespace Realmz.World
                     punchScale * breathScaleX,
                     punchScale * breathScaleY,
                     1f);
+
+                if (_recoilShakeTimer > 0f && _lungeCoroutine == null)
+                {
+                    _recoilShakeTimer = Mathf.Max(0f, _recoilShakeTimer - Time.deltaTime);
+                    if (_recoilShakeTimer <= 0f || !Application.isPlaying || !_isAlive)
+                    {
+                        _recoilShakeTimer = 0f;
+                        _spriteBillboardTransform.localPosition = Vector3.zero;
+                    }
+                    else
+                    {
+                        float normLeft = _recoilShakeTimer / Mathf.Max(0.0001f, _recoilShakeDuration);
+                        float shakeX = Mathf.Sin((1f - normLeft) * 44f) * _recoilShakeAmplitude * normLeft;
+                        _spriteBillboardTransform.localPosition = new Vector3(shakeX, 0f, 0f);
+                    }
+                }
             }
 
             if (_animState == UnitAnimState.Attack &&
@@ -1045,19 +1210,22 @@ namespace Realmz.World
 
             bool iconActive = _statusBadgeIcon != null && _statusBadgeIcon.gameObject.activeSelf && _statusBadgeIcon.sprite != null;
             bool labelActive = _statusBadgeLabel.gameObject.activeSelf;
+            float breakOffsetY = (_breakWeaknessRoot != null && _breakWeaknessRoot.activeSelf)
+                ? ((_breakWeaknessRect != null && _breakWeaknessRect.sizeDelta.y > 30f) ? 46f : 32f)
+                : 0f;
 
             if (iconActive && labelActive)
             {
-                _statusBadgeIcon.rectTransform.anchoredPosition = new Vector2(-58f, 38f);
-                _statusBadgeLabel.rectTransform.anchoredPosition = new Vector2(14f, 36f);
+                _statusBadgeIcon.rectTransform.anchoredPosition = new Vector2(-58f, 38f + breakOffsetY);
+                _statusBadgeLabel.rectTransform.anchoredPosition = new Vector2(14f, 36f + breakOffsetY);
             }
             else if (iconActive)
             {
-                _statusBadgeIcon.rectTransform.anchoredPosition = new Vector2(0f, 38f);
+                _statusBadgeIcon.rectTransform.anchoredPosition = new Vector2(0f, 38f + breakOffsetY);
             }
             else
             {
-                _statusBadgeLabel.rectTransform.anchoredPosition = new Vector2(0f, 36f);
+                _statusBadgeLabel.rectTransform.anchoredPosition = new Vector2(0f, 36f + breakOffsetY);
             }
         }
 
@@ -1122,6 +1290,9 @@ namespace Realmz.World
             _scalePunchTimer = 0f;
             _scalePunchDuration = 0f;
             _scalePunchPeak = 1f;
+            _recoilShakeTimer = 0f;
+            _recoilShakeDuration = 0f;
+            _recoilShakeAmplitude = 0f;
             if (_spriteBillboardTransform != null)
             {
                 _spriteBillboardTransform.localScale = Vector3.one;
@@ -1179,6 +1350,9 @@ namespace Realmz.World
             _scalePunchDuration = isCrit ? 0.24f : 0.18f;
             _scalePunchTimer = _scalePunchDuration;
             _scalePunchPeak = isCrit ? 1.16f : 1.08f;
+            _recoilShakeDuration = isCrit ? 0.22f : 0.16f;
+            _recoilShakeTimer = _recoilShakeDuration;
+            _recoilShakeAmplitude = isCrit ? 0.09f : 0.06f;
             _isHitFlashing = true;
             ApplyHitFlashTint();
             _hitFlashCoroutine = StartCoroutine(HitFlashRoutine(hitDuration));
@@ -1216,6 +1390,53 @@ namespace Realmz.World
             _isHitFlashing = true;
             ApplySpritePropertyBlock(_activeFlashTint);
             _hitFlashCoroutine = StartCoroutine(HitFlashRoutine(0.26f));
+        }
+
+        public void PlayShieldBreakEffect()
+        {
+            _recoilShakeDuration = 0.28f;
+            _recoilShakeTimer = _recoilShakeDuration;
+            _recoilShakeAmplitude = 0.12f;
+            TriggerTacticalFlash(ShieldBreakFlashTint, ShieldBreakFlashEmission, 0.28f, 1.22f);
+        }
+
+        public void PlayWeaknessFlash()
+        {
+            TriggerTacticalFlash(WeaknessFlashTint, WeaknessFlashEmission, 0.22f, 1.12f);
+        }
+
+        private void TriggerTacticalFlash(Color tint, Color emission, float duration, float peakScale)
+        {
+            EnsureHierarchy();
+            StopHitFlashCoroutine();
+
+            if (!_isAlive)
+            {
+                return;
+            }
+
+            if (!Application.isPlaying || !gameObject.activeInHierarchy)
+            {
+                _isHitFlashing = false;
+                _scalePunchTimer = 0f;
+                _scalePunchDuration = 0f;
+                _scalePunchPeak = 1f;
+                if (_spriteBillboardTransform != null)
+                {
+                    _spriteBillboardTransform.localScale = Vector3.one;
+                }
+                ApplySpriteTint(GetNormalSpriteTint());
+                return;
+            }
+
+            _activeFlashTint = tint;
+            _activeFlashEmission = emission;
+            _scalePunchDuration = duration;
+            _scalePunchTimer = duration;
+            _scalePunchPeak = peakScale;
+            _isHitFlashing = true;
+            ApplySpritePropertyBlock(_activeFlashTint);
+            _hitFlashCoroutine = StartCoroutine(HitFlashRoutine(duration));
         }
 
         public void ShowFloatingText(string message, Color color)
@@ -1374,24 +1595,38 @@ namespace Realmz.World
 
         private IEnumerator AttackLungeRoutine(Vector3 peakLocalOffset, float totalDuration)
         {
-            float halfDuration = Mathf.Max(0.005f, totalDuration * 0.5f);
+            float anticipationDuration = Mathf.Max(0.01f, totalDuration * 0.18f);
+            float forwardDuration = Mathf.Max(0.01f, totalDuration * 0.34f);
+            float recoverDuration = Mathf.Max(0.01f, totalDuration * 0.48f);
+            Vector3 pullBackOffset = -0.22f * peakLocalOffset;
             float elapsed = 0f;
 
-            while (elapsed < halfDuration && _spriteBillboardTransform != null)
+            while (elapsed < anticipationDuration && _spriteBillboardTransform != null)
             {
                 elapsed += Time.deltaTime;
-                float t = Mathf.Clamp01(elapsed / halfDuration);
-                float eased = 1f - ((1f - t) * (1f - t));
-                _spriteBillboardTransform.localPosition = peakLocalOffset * eased;
+                float t = Mathf.Clamp01(elapsed / anticipationDuration);
+                float eased = t * t;
+                _spriteBillboardTransform.localPosition = Vector3.Lerp(Vector3.zero, pullBackOffset, eased);
                 yield return null;
             }
 
             elapsed = 0f;
-            while (elapsed < halfDuration && _spriteBillboardTransform != null)
+            while (elapsed < forwardDuration && _spriteBillboardTransform != null)
             {
                 elapsed += Time.deltaTime;
-                float t = Mathf.Clamp01(elapsed / halfDuration);
-                _spriteBillboardTransform.localPosition = Vector3.Lerp(peakLocalOffset, Vector3.zero, t);
+                float t = Mathf.Clamp01(elapsed / forwardDuration);
+                float eased = 1f - ((1f - t) * (1f - t) * (1f - t));
+                _spriteBillboardTransform.localPosition = Vector3.Lerp(pullBackOffset, peakLocalOffset, eased);
+                yield return null;
+            }
+
+            elapsed = 0f;
+            while (elapsed < recoverDuration && _spriteBillboardTransform != null)
+            {
+                elapsed += Time.deltaTime;
+                float t = Mathf.Clamp01(elapsed / recoverDuration);
+                float eased = t * (2f - t);
+                _spriteBillboardTransform.localPosition = Vector3.Lerp(peakLocalOffset, Vector3.zero, eased);
                 yield return null;
             }
 
@@ -2082,6 +2317,38 @@ namespace Realmz.World
             _statusBadgeLabel = CreateTmpLabel(_expandedNameplateRoot.transform, "ConditionBadge", new Vector2(0f, 36f), new Vector2(176f, 20f), 14f, new Color(0.98f, 0.84f, 0.22f, 1f));
             _statusBadgeLabel.fontStyle = FontStyles.Bold;
             _statusBadgeLabel.gameObject.SetActive(false);
+
+            // Break / Weakness / Telegraph strip above NamePillEdge
+            _breakWeaknessRoot = new GameObject("BreakWeaknessPill");
+            _breakWeaknessRoot.transform.SetParent(_expandedNameplateRoot.transform, false);
+            _breakWeaknessRect = _breakWeaknessRoot.AddComponent<RectTransform>();
+            _breakWeaknessRect.anchorMin = new Vector2(0.5f, 0.5f);
+            _breakWeaknessRect.anchorMax = new Vector2(0.5f, 0.5f);
+            _breakWeaknessRect.anchoredPosition = new Vector2(0f, 46f);
+            _breakWeaknessRect.sizeDelta = new Vector2(216f, 24f);
+            _breakWeaknessBorder = _breakWeaknessRoot.AddComponent<Image>();
+            _breakWeaknessBorder.color = new Color(0.84f, 0.65f, 0.28f, 0.95f);
+            _breakWeaknessBorder.raycastTarget = false;
+
+            GameObject bwInnerGo = new GameObject("InnerBg");
+            bwInnerGo.transform.SetParent(_breakWeaknessRoot.transform, false);
+            RectTransform bwInnerRt = bwInnerGo.AddComponent<RectTransform>();
+            bwInnerRt.anchorMin = Vector2.zero;
+            bwInnerRt.anchorMax = Vector2.one;
+            bwInnerRt.offsetMin = new Vector2(1.5f, 1.5f);
+            bwInnerRt.offsetMax = new Vector2(-1.5f, -1.5f);
+            Image bwInnerBg = bwInnerGo.AddComponent<Image>();
+            bwInnerBg.color = new Color(0.05f, 0.07f, 0.13f, 0.96f);
+            bwInnerBg.raycastTarget = false;
+
+            _breakWeaknessLabel = CreateTmpLabel(bwInnerGo.transform, "BreakWeaknessText", Vector2.zero, new Vector2(208f, 36f), 13.5f, new Color(0.96f, 0.92f, 0.78f, 1f));
+            _breakWeaknessLabel.fontStyle = FontStyles.Bold;
+            _breakWeaknessLabel.richText = true;
+            _breakWeaknessLabel.enableAutoSizing = true;
+            _breakWeaknessLabel.fontSizeMin = 11.0f;
+            _breakWeaknessLabel.fontSizeMax = 14.0f;
+            _breakWeaknessLabel.textWrappingMode = TextWrappingModes.Normal;
+            _breakWeaknessRoot.SetActive(false);
 
             _expandedNameplateRoot.SetActive(false);
             hudGo.SetActive(false);

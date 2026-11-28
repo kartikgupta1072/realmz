@@ -1702,5 +1702,257 @@ namespace Realmz.PlayModeTests
                 Application.logMessageReceived -= LogHandler;
             }
         }
+
+        [UnityTest]
+        public IEnumerator PlayMode_M2_StoryTrapModal_And_ClassSkillsBreakCombat_VerifyCleanly()
+        {
+            var errors = new List<string>();
+            void LogHandler(string condition, string stackTrace, LogType type)
+            {
+                if (type == LogType.Error || type == LogType.Exception || type == LogType.Assert || type == LogType.Warning)
+                {
+                    if (!condition.Contains("Curl error") && !condition.Contains("LicenseClient"))
+                    {
+                        errors.Add($"[{type}] {condition}");
+                    }
+                }
+            }
+
+            Application.logMessageReceived += LogHandler;
+            try
+            {
+                AsyncOperation loadOp = SceneManager.LoadSceneAsync("M1_Bywater_Slice", LoadSceneMode.Single);
+                while (loadOp != null && !loadOp.isDone)
+                {
+                    yield return null;
+                }
+                yield return null;
+                yield return null;
+
+                BywaterGameController ctrl = Object.FindFirstObjectByType<BywaterGameController>();
+                Assert.That(ctrl, Is.Not.Null);
+                bool captureProofs = string.Equals(Environment.GetEnvironmentVariable("REALMZ_CAPTURE_PROOFS"), "1", StringComparison.Ordinal);
+
+                // 1. Story, Rumor & Rogue Trap/Lock Modal (smuggler_cache)
+                ctrl.StageScenarioEventShowcaseForCapture("smuggler_cache");
+                yield return null;
+                yield return null;
+
+                Assert.That(ctrl.hudController.IsScenarioEventModalOpen, Is.True, "ScenarioEventModal must open for smuggler_cache.");
+                Assert.That(ctrl.hudController.IsAnyModalOpen, Is.True);
+
+                GameObject eventModal = GameObject.Find("ScenarioEventModal");
+                Assert.That(eventModal, Is.Not.Null);
+                TMPro.TextMeshProUGUI[] modalLabels = eventModal.GetComponentsInChildren<TMPro.TextMeshProUGUI>(false);
+                for (int i = 0; i < modalLabels.Length; i++)
+                {
+                    TMPro.TextMeshProUGUI lbl = modalLabels[i];
+                    if (string.IsNullOrWhiteSpace(lbl.text)) continue;
+                    lbl.ForceMeshUpdate();
+                    Assert.That(lbl.isTextTruncated, Is.False,
+                        $"ScenarioEventModal label '{lbl.gameObject.name}' ('{lbl.text}') was truncated.");
+                }
+
+                if (captureProofs)
+                {
+                    CaptureCameraToPng(ctrl.GetComponentInChildren<Camera>() ?? Camera.main, ctrl.hudController,
+                        ProofPath("M2_StoryTrap_Modal_Proof.png"), 1600, 900);
+                }
+
+                // Ensure deterministic Rogue Disarm + Pick Lock success for test verification
+                for (int m = 0; m < ctrl.ExploreSession.Party.Members.Count; m++)
+                {
+                    ctrl.ExploreSession.Party.Members[m].Agility = 34;
+                }
+                int preGold = ctrl.ExploreSession.Party.Gold;
+
+                UnityEngine.UI.Button disarmBtn = GameObject.Find("ScenarioChoiceBtn_0")?.GetComponent<UnityEngine.UI.Button>();
+                Assert.That(disarmBtn != null && disarmBtn.interactable, Is.True, "Disarm trap button must be interactable.");
+                disarmBtn.onClick.Invoke();
+                yield return null;
+                Assert.That(ctrl.ExploreSession.HasScenarioFlag("smuggler_trap_disarmed"), Is.True, "Disarm Trap choice must set smuggler_trap_disarmed.");
+
+                UnityEngine.UI.Button pickLockBtn = GameObject.Find("ScenarioChoiceBtn_1")?.GetComponent<UnityEngine.UI.Button>();
+                Assert.That(pickLockBtn != null && pickLockBtn.interactable, Is.True, "Pick Lock button must unlock after trap disarm.");
+                pickLockBtn.onClick.Invoke();
+                yield return null;
+                Assert.That(ctrl.ExploreSession.HasScenarioFlag("smuggler_cache_opened"), Is.True, "Pick Lock choice must set smuggler_cache_opened.");
+                Assert.That(ctrl.ExploreSession.Party.Gold, Is.GreaterThan(preGold), "Opening smuggler_cache must award gold.");
+
+                ctrl.hudController.HideScenarioEventModal();
+                yield return null;
+                Assert.That(ctrl.hudController.IsScenarioEventModalOpen, Is.False);
+
+                // 2. Class Skills Bar + Weakness/Shield-Break/Telegraph Combat Proof
+                ctrl.StageBreakAndClassSkillsShowcaseForCapture();
+                yield return null;
+                yield return null;
+
+                GameObject skillsBar = GameObject.Find("ClassSkillsBar");
+                Assert.That(skillsBar != null && skillsBar.activeInHierarchy, Is.True, "ClassSkillsBar must be visible in combat.");
+                UnityEngine.UI.Button[] skillButtons = skillsBar.GetComponentsInChildren<UnityEngine.UI.Button>(false);
+                Assert.That(skillButtons.Length, Is.GreaterThanOrEqualTo(2), "Expected active hero class skill buttons.");
+                for (int i = 0; i < skillButtons.Length; i++)
+                {
+                    TMPro.TextMeshProUGUI[] sLabels = skillButtons[i].GetComponentsInChildren<TMPro.TextMeshProUGUI>(false);
+                    for (int j = 0; j < sLabels.Length; j++)
+                    {
+                        TMPro.TextMeshProUGUI lbl = sLabels[j];
+                        if (string.IsNullOrWhiteSpace(lbl.text)) continue;
+                        lbl.ForceMeshUpdate();
+                        Assert.That(lbl.isTextTruncated, Is.False,
+                            $"ClassSkillsBar label '{lbl.gameObject.name}' ('{lbl.text}') was truncated.");
+                    }
+                }
+
+                if (captureProofs)
+                {
+                    CaptureCameraToPng(ctrl.GetComponentInChildren<Camera>() ?? Camera.main, ctrl.hudController,
+                        ProofPath("M2_BreakWeakness_Skills_Proof.png"), 1600, 900);
+                }
+
+                // Execute a deterministic weakness + shield break + telegraph interrupt via ClassSkill
+                CombatantState hero = ctrl.CombatSession.CurrentActor;
+                Assert.That(hero, Is.Not.Null);
+                CombatantState targetEnemy = null;
+                for (int i = 0; i < ctrl.CombatSession.Combatants.Count; i++)
+                {
+                    CombatantState c = ctrl.CombatSession.Combatants[i];
+                    if (c.Side == CombatSide.Monster && c.IsAlive)
+                    {
+                        targetEnemy = c;
+                        break;
+                    }
+                }
+                Assert.That(targetEnemy, Is.Not.Null);
+
+                ClassSkillDefinition firstSkill = ClassSkillCatalog.GetById(hero.ActiveClassSkillIds[0]);
+                Assert.That(firstSkill, Is.Not.Null);
+                if (firstSkill.TargetMode != ClassSkillTargetMode.SingleEnemy)
+                {
+                    for (int s = 0; s < hero.ActiveClassSkillIds.Count; s++)
+                    {
+                        ClassSkillDefinition cand = ClassSkillCatalog.GetById(hero.ActiveClassSkillIds[s]);
+                        if (cand != null && (cand.TargetMode == ClassSkillTargetMode.SingleEnemy || cand.TargetMode == ClassSkillTargetMode.AreaOfEffect))
+                        {
+                            firstSkill = cand;
+                            break;
+                        }
+                    }
+                }
+
+                targetEnemy.SetWeaknesses(new[] { firstSkill.DamageTag }, maxShields: 1);
+                targetEnemy.SetTelegraph("Heavy Cleave", hero.Id);
+                hero.Economy.ResetSplitMpApTurn(CombatActionEconomy.DefaultBaseMpPerTurn, 0, CombatActionEconomy.DefaultBaseApPerTurn, 0, 0);
+                hero.Sp = hero.MaxSp;
+                GridCoord execCoord = targetEnemy.Position;
+
+                CombatActionResult skillRes = ctrl.CombatSession.ExecuteClassSkill(hero.Id, firstSkill.SkillId, execCoord);
+                Assert.That(skillRes.Success, Is.True, skillRes.Message);
+                Assert.That(skillRes.HitWeakness, Is.True, "Skill matching enemy weakness must set HitWeakness.");
+                Assert.That(skillRes.TriggeredBreak, Is.True, "Stripping last shield must set TriggeredBreak.");
+                Assert.That(skillRes.InterruptedTelegraph, Is.True, "Breaking telegraphing enemy must set InterruptedTelegraph.");
+                Assert.That(targetEnemy.IsBroken, Is.True);
+                Assert.That(targetEnemy.CurrentShields, Is.EqualTo(0));
+
+                Assert.That(errors, Is.Empty, "PlayMode M2 StoryTrap & ClassSkillsBreak errors:\n" + string.Join("\n", errors));
+            }
+            finally
+            {
+                Application.logMessageReceived -= LogHandler;
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator PlayMode_M1_EndToEndQuest_AcceptTrackTurnIn_AndJournalProof_VerifyCleanly()
+        {
+            var errors = new List<string>();
+            void LogHandler(string condition, string stackTrace, LogType type)
+            {
+                if (type == LogType.Error || type == LogType.Exception || type == LogType.Assert || type == LogType.Warning)
+                {
+                    if (!condition.Contains("Curl error") && !condition.Contains("LicenseClient"))
+                    {
+                        errors.Add($"[{type}] {condition}");
+                    }
+                }
+            }
+
+            Application.logMessageReceived += LogHandler;
+            try
+            {
+                AsyncOperation loadOp = SceneManager.LoadSceneAsync("M1_Bywater_Slice", LoadSceneMode.Single);
+                while (loadOp != null && !loadOp.isDone)
+                {
+                    yield return null;
+                }
+                yield return null;
+                yield return null;
+
+                BywaterGameController ctrl = Object.FindFirstObjectByType<BywaterGameController>();
+                Assert.That(ctrl, Is.Not.Null);
+                bool captureProofs = string.Equals(Environment.GetEnvironmentVariable("REALMZ_CAPTURE_PROOFS"), "1", StringComparison.Ordinal);
+
+                GameObject trackerPill = GameObject.Find("QuestTrackerPill");
+                Assert.That(trackerPill, Is.Not.Null, "QuestTrackerPill missing in exploration HUD.");
+                Assert.That(trackerPill.activeInHierarchy, Is.True, "QuestTrackerPill must be active in exploration mode.");
+
+                ctrl.StageQuestJournalShowcaseForCapture();
+                yield return null;
+                yield return null;
+
+                Assert.That(ctrl.hudController.IsQuestJournalOpen, Is.True, "QuestJournalModal must be open after showcase staging.");
+                GameObject journalModal = GameObject.Find("QuestJournalModal");
+                Assert.That(journalModal, Is.Not.Null, "QuestJournalModal GameObject missing.");
+
+                TMPro.TextMeshProUGUI[] modalLabels = journalModal.GetComponentsInChildren<TMPro.TextMeshProUGUI>(false);
+                for (int i = 0; i < modalLabels.Length; i++)
+                {
+                    TMPro.TextMeshProUGUI lbl = modalLabels[i];
+                    if (string.IsNullOrWhiteSpace(lbl.text))
+                    {
+                        continue;
+                    }
+                    lbl.ForceMeshUpdate();
+                    Assert.That(lbl.isTextTruncated, Is.False,
+                        $"QuestJournalModal label '{lbl.gameObject.name}' ('{lbl.text}') was truncated.");
+                }
+
+                if (captureProofs)
+                {
+                    CaptureCameraToPng(ctrl.GetComponentInChildren<Camera>() ?? Camera.main, ctrl.hudController,
+                        ProofPath("M1_QuestJournal_Modal_Proof.png"), 1600, 900);
+                }
+
+                int preGold = ctrl.ExploreSession.Party.Gold;
+                UnityEngine.UI.Button storyTurnInBtn = GameObject.Find("StoryQuestTurnInBtn")?.GetComponent<UnityEngine.UI.Button>();
+                UnityEngine.UI.Button bountyTurnInBtn = GameObject.Find("BountyActionBtn_0")?.GetComponent<UnityEngine.UI.Button>();
+                Assert.That(storyTurnInBtn != null && storyTurnInBtn.interactable, Is.True, "StoryQuestTurnInBtn must be interactable.");
+                Assert.That(bountyTurnInBtn != null && bountyTurnInBtn.interactable, Is.True, "BountyActionBtn_0 must be interactable.");
+
+                storyTurnInBtn.onClick.Invoke();
+                bountyTurnInBtn.onClick.Invoke();
+                yield return null;
+
+                Assert.That(ctrl.ExploreSession.Party.Gold, Is.EqualTo(preGold + 370), "Turn-in must award +250g story +120g bounty = +370g.");
+                bool hasBuckler = ctrl.ExploreSession.Party.Stash.Any(s => s.ItemId == 913 && s.Quantity > 0);
+                bool hasBountyItem = ctrl.ExploreSession.Party.Stash.Any(s => s.ItemId == 905 && s.Quantity > 0);
+                Assert.That(hasBuckler, Is.True, "Stash must contain Item #913 (Consecrated Buckler).");
+                Assert.That(hasBountyItem, Is.True, "Stash must contain Item #905 (bounty reward).");
+                Assert.That(ctrl.ExploreSession.QuestJournal.GetStoryQuestObjective(ctrl.ExploreSession.CurrentMap.MapId).Status, Is.EqualTo(QuestStatus.Completed));
+                Assert.That(ctrl.ExploreSession.QuestJournal.GetBountyStatus("bounty_river_frogs"), Is.EqualTo(QuestStatus.Completed));
+
+                ctrl.hudController.HideQuestJournalModal();
+                yield return null;
+                Assert.That(ctrl.hudController.IsQuestJournalOpen, Is.False);
+                Assert.That(trackerPill.activeInHierarchy, Is.True, "QuestTrackerPill should remain visible in exploration mode after closing modal.");
+
+                Assert.That(errors, Is.Empty, "PlayMode M1 EndToEndQuest errors:\n" + string.Join("\n", errors));
+            }
+            finally
+            {
+                Application.logMessageReceived -= LogHandler;
+            }
+        }
     }
 }

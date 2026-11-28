@@ -61,7 +61,7 @@ Material:
     - _UnitDepthSculpt: 0.85
     - _UnitFootAO: 0.22
     - _UnitSpecStrength: 0.65
-    - _UnitSunRimStrength: 0.72
+    - _UnitSunRimStrength: 0
     - _VariantIndex: 0
     - _WindFreq: 0.45
     - _WindGustInfluence: 0.08

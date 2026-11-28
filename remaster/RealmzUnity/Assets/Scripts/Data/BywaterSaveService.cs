@@ -84,6 +84,15 @@ namespace Realmz.Data
     }
 
     [Serializable]
+    public sealed class SavedQuestProgressEntry
+    {
+        public string questId = string.Empty;
+        public int progress;
+        public bool accepted;
+        public bool completed;
+    }
+
+    [Serializable]
     public sealed class BywaterSaveData
     {
         public int version = BywaterSaveService.CurrentSaveVersion;
@@ -107,6 +116,8 @@ namespace Realmz.Data
         public ulong prngState;
         public string prngStateText = "0";
         public string[] clearedEncounterIds = Array.Empty<string>();
+        public string[] scenarioFlags = Array.Empty<string>();
+        public SavedQuestProgressEntry[] quests = Array.Empty<SavedQuestProgressEntry>();
         public SavedZoneCooldownEntry[] zoneCooldowns = Array.Empty<SavedZoneCooldownEntry>();
         public SavedFogMapEntry[] exploredFogByMap = Array.Empty<SavedFogMapEntry>();
         public string weatherState = "Clear";
@@ -116,11 +127,11 @@ namespace Realmz.Data
     }
 
     /// <summary>
-    /// Atomic JSON persistence service for City of Bywater exploration sessions (v4 schema with v1/v2/v3 backward compatibility).
+    /// Atomic JSON persistence service for City of Bywater exploration sessions (v5 schema with v1-v4 backward compatibility).
     /// </summary>
     public static class BywaterSaveService
     {
-        public const int CurrentSaveVersion = 4;
+        public const int CurrentSaveVersion = 5;
         private const ulong DefaultFallbackSeed = 0x5245414C4D5AUL;
 
         public static BywaterSaveData CaptureSnapshot(
@@ -143,6 +154,16 @@ namespace Realmz.Data
                 }
             }
             clearedIds.Sort(StringComparer.OrdinalIgnoreCase);
+
+            List<string> scenarioFlags = new List<string>(session.ScenarioFlags.Count);
+            foreach (string flag in session.ScenarioFlags)
+            {
+                if (!string.IsNullOrWhiteSpace(flag))
+                {
+                    scenarioFlags.Add(flag.Trim());
+                }
+            }
+            scenarioFlags.Sort(StringComparer.OrdinalIgnoreCase);
 
             SavedStashEntry[] stashEntries = new SavedStashEntry[session.Party.Stash.Count];
             for (int i = 0; i < session.Party.Stash.Count; i++)
@@ -254,6 +275,20 @@ namespace Realmz.Data
             }
             cooldownEntries.Sort((a, b) => string.Compare(a.zoneKey, b.zoneKey, StringComparison.OrdinalIgnoreCase));
 
+            IReadOnlyList<QuestProgressSnapshotEntry> exportedQuests = session.QuestJournal.ExportSnapshot();
+            SavedQuestProgressEntry[] questEntries = new SavedQuestProgressEntry[exportedQuests.Count];
+            for (int i = 0; i < exportedQuests.Count; i++)
+            {
+                QuestProgressSnapshotEntry q = exportedQuests[i];
+                questEntries[i] = new SavedQuestProgressEntry
+                {
+                    questId = q.QuestId ?? string.Empty,
+                    progress = q.Progress,
+                    accepted = q.Accepted,
+                    completed = q.Completed
+                };
+            }
+
             BywaterSaveData snapshot = new BywaterSaveData
             {
                 version = CurrentSaveVersion,
@@ -277,6 +312,8 @@ namespace Realmz.Data
                 prngState = seedState,
                 prngStateText = seedState.ToString(CultureInfo.InvariantCulture),
                 clearedEncounterIds = clearedIds.ToArray(),
+                scenarioFlags = scenarioFlags.ToArray(),
+                quests = questEntries,
                 zoneCooldowns = cooldownEntries.ToArray(),
                 members = memberStates,
                 stash = stashEntries,
@@ -347,6 +384,31 @@ namespace Realmz.Data
                 cooldowns,
                 weather: restoredWeather,
                 worldClockMinutes: restoredClockMinutes);
+            session.ClearAndRestoreScenarioFlags(data.scenarioFlags);
+            if (data.quests != null && data.quests.Length > 0)
+            {
+                List<QuestProgressSnapshotEntry> questEntries = new List<QuestProgressSnapshotEntry>(data.quests.Length);
+                for (int i = 0; i < data.quests.Length; i++)
+                {
+                    SavedQuestProgressEntry q = data.quests[i];
+                    if (q == null || string.IsNullOrWhiteSpace(q.questId))
+                    {
+                        continue;
+                    }
+
+                    questEntries.Add(new QuestProgressSnapshotEntry(
+                        q.questId,
+                        q.progress,
+                        q.accepted,
+                        q.completed));
+                }
+
+                session.QuestJournal.RestoreSnapshot(questEntries);
+            }
+            else
+            {
+                session.QuestJournal.RestoreSnapshot(Array.Empty<QuestProgressSnapshotEntry>());
+            }
 
             if (data.exploredFogByMap != null && data.exploredFogByMap.Length > 0)
             {
@@ -888,6 +950,8 @@ namespace Realmz.Data
                 prngState = DefaultFallbackSeed,
                 prngStateText = DefaultFallbackSeed.ToString(CultureInfo.InvariantCulture),
                 clearedEncounterIds = Array.Empty<string>(),
+                scenarioFlags = Array.Empty<string>(),
+                quests = Array.Empty<SavedQuestProgressEntry>(),
                 exploredFogByMap = Array.Empty<SavedFogMapEntry>(),
                 members = members.ToArray(),
                 stash = stash.ToArray(),
@@ -900,6 +964,8 @@ namespace Realmz.Data
             data.facing = string.IsNullOrWhiteSpace(data.facing) ? "South" : data.facing;
             data.weatherState = string.IsNullOrWhiteSpace(data.weatherState) ? "Clear" : data.weatherState.Trim();
             data.clearedEncounterIds ??= Array.Empty<string>();
+            data.scenarioFlags ??= Array.Empty<string>();
+            data.quests ??= Array.Empty<SavedQuestProgressEntry>();
             data.zoneCooldowns ??= Array.Empty<SavedZoneCooldownEntry>();
             data.exploredFogByMap ??= Array.Empty<SavedFogMapEntry>();
             data.members ??= Array.Empty<SavedMemberState>();

@@ -50,6 +50,7 @@ namespace Realmz.Game
         [Header("Stage 2 Assets")]
         public AudioMixer masterMixer;
         public RealmzBalanceCatalog balanceCatalog;
+        public RealmzFeelConfig feelConfig;
 
         private bool _isMasterMixerBound;
         private float _lastAppliedNormalizedTime = -1f;
@@ -75,8 +76,10 @@ namespace Realmz.Game
 
         private readonly Dictionary<string, BywaterUnitView> _combatUnitViews =
             new Dictionary<string, BywaterUnitView>(StringComparer.Ordinal);
+        private readonly Stack<BywaterUnitView> _combatUnitViewPool = new Stack<BywaterUnitView>(12);
         private readonly List<string> _combatLogLines = new List<string>(64);
         private Transform _unitsContainer;
+        private Transform _combatUnitPoolContainer;
 
         private bool _isInCombat;
         private bool _isCampActive;
@@ -98,6 +101,7 @@ namespace Realmz.Game
         private CombatActionMode _activeCombatMode = CombatActionMode.Smart;
         private int _selectedSpellId = -1;
         private int _selectedSpellPowerLevel = 1;
+        private string _selectedClassSkillId = string.Empty;
         private GridCoord _lastCombatHover = new GridCoord(-1, -1);
         private bool _combatHoverDirty = true;
         private int _speedIndex;
@@ -148,6 +152,7 @@ namespace Realmz.Game
         private bool _wasTempleOpen;
         private CartographyNpcPlacement? _pendingNpcInteraction;
         private MapPointOfInterest _pendingPoiInteraction;
+        private ScenarioEventNode _pendingScenarioEvent;
         private readonly List<Vector3> _combatPathWorldScratch = new List<Vector3>(16);
         private readonly List<GridCoord> _aiPathStepsScratch = new List<GridCoord>(32);
         private readonly AStarPathfinder _combatAiPathfinder = new AStarPathfinder(16, 16);
@@ -170,6 +175,7 @@ namespace Realmz.Game
         private string _selectedDeploymentHeroId;
         private int _lastCombatRoundForTorch;
         private int _lastSyncedTorchMinute = -1;
+        private bool _recordedQuestKillsForBattle;
 
         public bool IsInCombat => _isInCombat;
         public int ActiveExploreViewCount => _exploreHeroViews.Count;
@@ -179,8 +185,73 @@ namespace Realmz.Game
         public int SpeedIndex => _speedIndex;
         public CombatActionMode ActiveCombatMode => _activeCombatMode;
         public int SelectedSpellId => _selectedSpellId;
-        public float GetCombatMoveTileDuration() => CombatMoveStepDurations[Mathf.Clamp(_speedIndex, 0, CombatMoveStepDurations.Length - 1)];
-        public float GetCombatAttackDuration() => CombatAttackDurations[Mathf.Clamp(_speedIndex, 0, CombatAttackDurations.Length - 1)];
+        public string SelectedClassSkillId => _selectedClassSkillId;
+        private float GetExploreStepDuration()
+        {
+            return feelConfig != null ? Mathf.Max(0.01f, feelConfig.exploreStepDurationSeconds) : ExploreStepDurationSeconds;
+        }
+
+        private float GetCampSemicircleRadius()
+        {
+            return feelConfig != null ? Mathf.Max(0.1f, feelConfig.campSemicircleRadius) : CampSemicircleRadius;
+        }
+
+        private float GetEnemyIntentFlashSeconds()
+        {
+            return feelConfig != null ? Mathf.Max(0f, feelConfig.enemyIntentFlashSeconds) : EnemyIntentFlashSeconds;
+        }
+
+        private float GetSpeedDelay(int speedIndex)
+        {
+            int clamped = Mathf.Clamp(speedIndex, 0, SpeedDelays.Length - 1);
+            return feelConfig != null ? feelConfig.GetSpeedDelay(clamped) : SpeedDelays[clamped];
+        }
+
+        public float GetCombatMoveTileDuration()
+        {
+            int clamped = Mathf.Clamp(_speedIndex, 0, CombatMoveStepDurations.Length - 1);
+            return feelConfig != null ? feelConfig.GetCombatMoveDuration(clamped) : CombatMoveStepDurations[clamped];
+        }
+
+        public float GetCombatAttackDuration()
+        {
+            int clamped = Mathf.Clamp(_speedIndex, 0, CombatAttackDurations.Length - 1);
+            return feelConfig != null ? feelConfig.GetCombatAttackDuration(clamped) : CombatAttackDurations[clamped];
+        }
+
+        public bool TryExploreStepForSoak(int dx, int dy)
+        {
+            if (_isInCombat || ExploreSession == null || ExploreSession.CurrentMap == null)
+            {
+                return false;
+            }
+
+            if (dx == 0 && dy == 0)
+            {
+                return false;
+            }
+
+            _pendingNpcInteraction = null;
+            _pendingPoiInteraction = null;
+            if (_isCampActive)
+            {
+                ExitCampMode();
+            }
+
+            StopExploreWalkCoroutine();
+            GridCoord nextTile = new GridCoord(ExploreSession.Position.X + dx, ExploreSession.Position.Y + dy);
+            if (ExecuteSingleExploreStep(nextTile, animate: true, out ExplorationStepResult stepRes))
+            {
+                HandleExplorationStepHalt(stepRes);
+            }
+
+            return stepRes != null && stepRes.Moved;
+        }
+
+        public void SetAutoCombatForSoak(bool enabled)
+        {
+            SetAutoCombatEnabled(enabled);
+        }
         public ExplorationSession ExploreSession { get; private set; }
         public TacticalCombatSession CombatSession { get; private set; }
         public BywaterM1Bundle Bundle { get; private set; }
@@ -254,12 +325,20 @@ namespace Realmz.Game
             if (cameraRig != null)
             {
                 cameraRig.SetHudController(hudController);
+                if (feelConfig != null)
+                {
+                    cameraRig.ApplyFeelConfig(feelConfig);
+                }
             }
         }
 
         private void Start()
         {
             ResolveSceneReferences();
+            if (feelConfig != null && cameraRig != null)
+            {
+                cameraRig.ApplyFeelConfig(feelConfig);
+            }
 
             _roller = new DeterministicDiceRoller(ResolveStartupSeed());
 
@@ -307,7 +386,18 @@ namespace Realmz.Game
             ResetPartyTrailHistory(ExploreSession.Position, ExploreSession.CurrentMap, ExploreSession.Facing);
 
             EnterExplorationView(immediateCamera: true);
+            PrewarmCombatUnitViewPool(10);
             hudController?.ShowToast("Welcome to City of Bywater! Left-click or WASD to explore.", 3.5f);
+
+            if (BywaterPerfSoakDriver.ShouldActivateFromEnvironment())
+            {
+                BywaterPerfSoakDriver soakDriver = GetComponent<BywaterPerfSoakDriver>();
+                if (soakDriver == null)
+                {
+                    soakDriver = gameObject.AddComponent<BywaterPerfSoakDriver>();
+                }
+                soakDriver.Initialize(this);
+            }
         }
 
         private void OnDisable()
@@ -544,6 +634,7 @@ namespace Realmz.Game
             _activeMoveSteps.Clear();
             _activeMoveStepIndex = 0;
             TryCompletePendingNpcInteraction();
+            TryCompletePendingScenarioEvent();
         }
 
         public void StageCombatOverlayShowcaseForCapture()
@@ -670,6 +761,7 @@ namespace Realmz.Game
 
             _activeCombatMode = CombatActionMode.Smart;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
             _selectedSpellId = current.SpellIds.Count > 0 ? current.SpellIds[0] : -1;
             _hoveredCombatUnitId = null;
 
@@ -698,6 +790,201 @@ namespace Realmz.Game
             hudController?.ClearCombatHoverPreview();
             RefreshUnitNameplates();
 
+            _showcaseMouseAnchor = Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
+            _freezeHoverForShowcase = true;
+
+            RefreshCombatHudState();
+            hudController?.HideToast();
+        }
+
+        public void StageScenarioEventShowcaseForCapture(string eventId)
+        {
+            if (ExploreSession == null || Bundle == null || hudController == null)
+            {
+                return;
+            }
+
+            if (_isInCombat)
+            {
+                ExitCombatToExploration(syncPartyFromCombat: false);
+            }
+
+            if (_isCampActive)
+            {
+                ExitCampMode();
+            }
+
+            hudController.CloseAllModals();
+            ScenarioEventNode ev = ScenarioEventCatalog.GetById(eventId) ?? ScenarioEventCatalog.GetById("smuggler_cache");
+            if (ev == null)
+            {
+                return;
+            }
+
+            string targetMap = string.IsNullOrWhiteSpace(ev.MapId) ? "land_0" : ev.MapId;
+            GridCoord partyPos = ev.Coord;
+            if (Bundle.Maps.TryGetValue(targetMap, out TileMapData mapData) &&
+                !mapData.IsPassable(partyPos.X, partyPos.Y, ExploreSession.Party.HasBoat))
+            {
+                TryFindAdjacentPassableTile(mapData, partyPos, partyPos, ExploreSession.Party.HasBoat, out partyPos);
+            }
+
+            ExploreSession = new ExplorationSession(
+                Bundle.Maps,
+                targetMap,
+                ExploreSession.Party,
+                _roller,
+                partyPos);
+            ResetPartyTrailHistory(ExploreSession.Position, ExploreSession.CurrentMap, ExploreSession.Facing);
+            EnterExplorationView(immediateCamera: true);
+
+            _showcaseMouseAnchor = Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
+            _freezeHoverForShowcase = true;
+
+            OpenScenarioEventModal(ev);
+            hudController.HideToast();
+        }
+
+        public void StageBreakAndClassSkillsShowcaseForCapture()
+        {
+            if (ExploreSession == null || Bundle == null)
+            {
+                return;
+            }
+
+            if (_isInCombat)
+            {
+                ExitCombatToExploration(syncPartyFromCombat: false);
+            }
+
+            _forcedCombatArenaArchetype = CombatArenaArchetype.RuinsOutskirts;
+            try
+            {
+                ExploreSession = new ExplorationSession(
+                    Bundle.Maps,
+                    "land_0",
+                    ExploreSession.Party,
+                    _roller,
+                    new GridCoord(18, 54));
+                _hasAppliedLightingState = false;
+                worldRenderer?.RenderMap(ExploreSession.CurrentMap, ExploreSession.Position, forceRebuild: true);
+                TriggerDemoSkirmish(enterDeployment: false);
+            }
+            finally
+            {
+                _forcedCombatArenaArchetype = null;
+            }
+
+            if (CombatSession == null)
+            {
+                return;
+            }
+
+            StopAiCoroutine();
+
+            int guard = 0;
+            while (CombatSession.Outcome == CombatOutcome.InProgress && guard < 16)
+            {
+                guard++;
+                CombatantState actor = CombatSession.CurrentActor;
+                if (actor == null)
+                {
+                    break;
+                }
+
+                if (actor.Side == CombatSide.Monster)
+                {
+                    CombatSession.ExecuteMonsterAiTurn();
+                    continue;
+                }
+
+                if (actor.ActiveClassSkillIds != null && actor.ActiveClassSkillIds.Count > 0)
+                {
+                    ClassSkillDefinition primary = ClassSkillCatalog.GetById(actor.ActiveClassSkillIds[0]);
+                    if (primary != null && primary.TargetMode == ClassSkillTargetMode.SingleEnemy)
+                    {
+                        break;
+                    }
+                }
+
+                CombatSession.EndTurn();
+            }
+
+            CombatantState current = CombatSession.CurrentActor;
+            CombatantState showcaseEnemy = null;
+            for (int i = 0; i < CombatSession.Combatants.Count; i++)
+            {
+                CombatantState c = CombatSession.Combatants[i];
+                if (c.Side == CombatSide.Monster && c.IsAlive)
+                {
+                    showcaseEnemy = c;
+                    break;
+                }
+            }
+
+            if (current != null && showcaseEnemy != null)
+            {
+                GridCoord adj = new GridCoord(
+                    Mathf.Clamp(showcaseEnemy.Position.X - 1, 0, CombatSession.Grid.Width - 1),
+                    showcaseEnemy.Position.Y);
+                if (CombatSession.Grid.IsWalkable(adj.X, adj.Y) && GetLivingUnitAt(adj) == null)
+                {
+                    current.Position = adj;
+                }
+
+                showcaseEnemy.SetTelegraph("Heavy Cleave", current.Id);
+                if (showcaseEnemy.Weaknesses != null && showcaseEnemy.Weaknesses.Count > 0)
+                {
+                    showcaseEnemy.DiscoveredWeaknesses.Add(showcaseEnemy.Weaknesses[0]);
+                }
+                if (showcaseEnemy.CurrentShields > 1)
+                {
+                    showcaseEnemy.CurrentShields = Math.Max(1, showcaseEnemy.MaxShields - 1);
+                }
+            }
+
+            for (int i = 0; i < CombatSession.Combatants.Count; i++)
+            {
+                CombatantState unit = CombatSession.Combatants[i];
+                if (_combatUnitViews.TryGetValue(unit.Id, out BywaterUnitView uView) && uView != null)
+                {
+                    uView.SetWorldPosition(GridToWorldAtElevation(LocalToWorld(unit.Position)));
+                }
+            }
+
+            SyncAllCombatUnitViews();
+
+            if (current != null && current.ActiveClassSkillIds != null && current.ActiveClassSkillIds.Count > 0)
+            {
+                _selectedClassSkillId = current.ActiveClassSkillIds[0];
+                _activeCombatMode = CombatActionMode.ClassSkill;
+            }
+            else
+            {
+                _activeCombatMode = CombatActionMode.Smart;
+            }
+
+            RefreshCombatStaticOverlays(current);
+            CollectActiveUnitWorldPositions(_treeFadePositionsScratch);
+            if (cameraRig != null)
+            {
+                cameraRig.FrameCombatantsInSafeViewport(_treeFadePositionsScratch, immediate: true);
+            }
+            worldRenderer?.UpdateTreeOcclusionFade(_treeFadePositionsScratch, fadeCenterBuildingsInCombat: true);
+
+            if (showcaseEnemy != null)
+            {
+                UpdateCombatHoverVisuals(showcaseEnemy.Position);
+                Camera cam = cameraRig != null ? cameraRig.GetComponentInChildren<Camera>() : null;
+                if (cam == null) cam = Camera.main;
+                if (cam != null)
+                {
+                    Vector3 enemyWorld = GridToWorldAtElevation(LocalToWorld(showcaseEnemy.Position));
+                    hudController?.UpdateCursorTooltipPosition(cam.WorldToScreenPoint(enemyWorld));
+                }
+            }
+
+            RefreshUnitNameplates();
             _showcaseMouseAnchor = Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
             _freezeHoverForShowcase = true;
 
@@ -747,6 +1034,73 @@ namespace Realmz.Game
             _lastExploreHoverCoord = new GridCoord(-1, -1);
             _exploreHoverDirty = true;
             UpdateExplorationHoverVisuals(previewTarget);
+
+            _showcaseMouseAnchor = Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
+            _freezeHoverForShowcase = true;
+        }
+
+        public void StageQuestJournalShowcaseForCapture()
+        {
+            if (ExploreSession == null || Bundle == null)
+            {
+                return;
+            }
+
+            if (_isInCombat)
+            {
+                ExitCombatToExploration(syncPartyFromCombat: false);
+            }
+
+            if (_isCampActive)
+            {
+                ExitCampMode();
+            }
+
+            hudController?.CloseAllModals();
+            hudController?.HideOutcomeModal();
+            hudController?.HideToast();
+
+            GridCoord targetPos = new GridCoord(10, 9);
+            if (ExploreSession.CurrentMap == null || ExploreSession.CurrentMap.IsDungeon)
+            {
+                IReadOnlyList<QuestProgressSnapshotEntry> savedQuests = ExploreSession.QuestJournal.ExportSnapshot();
+                string[] savedFlags = new string[ExploreSession.ScenarioFlags.Count];
+                int fi = 0;
+                foreach (string flag in ExploreSession.ScenarioFlags)
+                {
+                    savedFlags[fi++] = flag;
+                }
+
+                ExploreSession = new ExplorationSession(
+                    Bundle.Maps,
+                    "land_0",
+                    ExploreSession.Party,
+                    _roller,
+                    startPosition: targetPos);
+                ExploreSession.ClearAndRestoreScenarioFlags(savedFlags);
+                ExploreSession.QuestJournal.RestoreSnapshot(savedQuests);
+            }
+            else
+            {
+                ExploreSession.MoveAlongPath(targetPos, autoHaltOnEvents: false);
+            }
+
+            ResetPartyTrailHistory(ExploreSession.Position, ExploreSession.CurrentMap, ExploreSession.Facing);
+            EnterExplorationView(immediateCamera: true);
+
+            ExploreSession.QuestJournal.AcceptStoryQuest();
+            ExploreSession.QuestJournal.AcceptBounty("bounty_river_frogs");
+            for (int i = 0; i < 4; i++)
+            {
+                ExploreSession.QuestJournal.RecordMonsterKill("Giant Frog");
+            }
+            ExploreSession.SetScenarioFlag("heard_crypt_rumor");
+            ExploreSession.SetScenarioFlag("crypt_lord_defeated");
+
+            hudController?.CloseAllModals();
+            hudController?.RefreshExploreHud(ExploreSession, Bundle, null, null, 0, string.Empty, false, _lastContextPoiLabel);
+            hudController?.ToggleQuestJournalModal(true, ExploreSession, Bundle);
+            hudController?.HideToast();
 
             _showcaseMouseAnchor = Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
             _freezeHoverForShowcase = true;
@@ -980,6 +1334,11 @@ namespace Realmz.Game
                 balanceCatalog = Resources.Load<RealmzBalanceCatalog>("RealmzBalanceCatalog");
             }
 
+            if (feelConfig == null)
+            {
+                feelConfig = Resources.Load<RealmzFeelConfig>("RealmzFeelConfig");
+            }
+
             if (masterMixer != null && audioDirector != null && !_isMasterMixerBound)
             {
                 audioDirector.BindMixer(masterMixer);
@@ -1014,6 +1373,11 @@ namespace Realmz.Game
                 audioDirector?.PlayUiClick();
                 hudController.TogglePartyPanel();
             };
+            hudController.OnToggleQuestJournalRequested += HandleToggleQuestJournal;
+            hudController.OnAcceptStoryQuestRequested += HandleAcceptStoryQuest;
+            hudController.OnTurnInStoryQuestRequested += HandleTurnInStoryQuest;
+            hudController.OnAcceptBountyRequested += HandleAcceptBounty;
+            hudController.OnTurnInBountyRequested += HandleTurnInBounty;
             hudController.OnToggleShopRequested += HandleToggleShop;
             hudController.OnCampButtonRequested += EnterCampMode;
             hudController.OnShrineRequested += HandleQuickShrine;
@@ -1059,6 +1423,7 @@ namespace Realmz.Game
             hudController.OnEndTurnRequested += HandleEndTurn;
             hudController.OnCycleSpeedRequested += HandleCycleSpeed;
             hudController.OnSpellSelected += HandleSpellSelected;
+            hudController.OnClassSkillSelected += HandleClassSkillSelected;
             hudController.OnSpellPowerLevelSelected += HandleSpellPowerLevelSelected;
             hudController.OnOutOfCombatUtilitySpellRequested += HandleOutOfCombatUtilitySpell;
             hudController.OnOutOfCombatKnownSpellRequested += HandleOutOfCombatKnownSpell;
@@ -1336,6 +1701,11 @@ namespace Realmz.Game
                 hudController?.TogglePartyPanel();
                 return;
             }
+            if (kb.jKey.wasPressedThisFrame && (!modalOpen || hudController.IsQuestJournalOpen))
+            {
+                HandleToggleQuestJournal();
+                return;
+            }
             if (kb.bKey.wasPressedThisFrame && (!modalOpen || hudController.IsShopOpen || hudController.IsTempleOpen))
             {
                 HandleToggleShop();
@@ -1467,7 +1837,7 @@ namespace Realmz.Game
                 return;
             }
 
-            _keyboardStepCooldown = ExploreStepDurationSeconds;
+            _keyboardStepCooldown = GetExploreStepDuration();
             _pendingNpcInteraction = null;
             _pendingPoiInteraction = null;
             if (_isCampActive)
@@ -1487,6 +1857,16 @@ namespace Realmz.Game
         {
             if (hudController != null && hudController.IsEncounterInterceptOpen)
             {
+                return;
+            }
+            if (hudController != null && hudController.IsScenarioEventModalOpen)
+            {
+                hudController.HideScenarioEventModal();
+                return;
+            }
+            if (hudController != null && hudController.IsQuestJournalOpen)
+            {
+                hudController.HideQuestJournalModal();
                 return;
             }
             if (hudController != null && hudController.IsQuickResolveOpen)
@@ -1606,6 +1986,7 @@ namespace Realmz.Game
             hudController?.HideQuickResolveModal();
             hudController?.HideEncounterInterceptModal();
             ClearPendingScoutingReport();
+            worldRenderer?.SetScenarioEventMarkers(ExploreSession.GetActiveEventsOnCurrentMap());
             RefreshContextualExplorePoi();
             RefreshNpcPrompts();
             hudController?.RefreshExploreHud(ExploreSession, Bundle, null, null, 0, string.Empty, false, _lastContextPoiLabel);
@@ -1871,7 +2252,7 @@ namespace Realmz.Game
                 else
                 {
                     _singleStepWorldScratch[0] = worldPos;
-                    view.MoveAlongWorldPath(_singleStepWorldScratch, ExploreStepDurationSeconds);
+                    view.MoveAlongWorldPath(_singleStepWorldScratch, GetExploreStepDuration());
                 }
             }
         }
@@ -1920,6 +2301,30 @@ namespace Realmz.Game
 
             _pendingNpcInteraction = null;
             _pendingPoiInteraction = null;
+            _pendingScenarioEvent = null;
+
+            if (TryFindActiveScenarioEventNear(worldCoord, maxDist: 1, out ScenarioEventNode clickedScenarioEvent))
+            {
+                if (ExploreSession.Position.ChebyshevDistance(clickedScenarioEvent.Coord) <= 1)
+                {
+                    OpenScenarioEventModal(clickedScenarioEvent);
+                    return;
+                }
+
+                if (map.IsPassable(clickedScenarioEvent.Coord.X, clickedScenarioEvent.Coord.Y, ExploreSession.Party.HasBoat))
+                {
+                    _pendingScenarioEvent = clickedScenarioEvent;
+                    StartWalkToExploreTile(clickedScenarioEvent.Coord);
+                    return;
+                }
+
+                if (TryFindAdjacentPassableTile(map, ExploreSession.Position, clickedScenarioEvent.Coord, ExploreSession.Party.HasBoat, out GridCoord eventApproach))
+                {
+                    _pendingScenarioEvent = clickedScenarioEvent;
+                    StartWalkToExploreTile(eventApproach);
+                    return;
+                }
+            }
 
             if (TryFindClickableExplorePoi(map, worldCoord, out MapPointOfInterest clickedPoi))
             {
@@ -2044,7 +2449,7 @@ namespace Realmz.Game
                 {
                     if (stepRes != null && stepRes.Moved)
                     {
-                        float waitRem = ExploreStepDurationSeconds;
+                        float waitRem = GetExploreStepDuration();
                         while (waitRem > 0f)
                         {
                             yield return null;
@@ -2061,7 +2466,7 @@ namespace Realmz.Game
                     yield break;
                 }
 
-                accumulator += ExploreStepDurationSeconds;
+                accumulator += GetExploreStepDuration();
                 while (accumulator > 0f)
                 {
                     yield return null;
@@ -2083,6 +2488,7 @@ namespace Realmz.Game
                     HandlePoiArrival(arrivedPoi);
                 }
             }
+            TryCompletePendingScenarioEvent();
         }
 
         private bool ExecuteSingleExploreStep(GridCoord nextTile, bool animate, out ExplorationStepResult stepRes, bool markHoverDirty = true)
@@ -2145,7 +2551,7 @@ namespace Realmz.Game
                 if (doAnimate)
                 {
                     _singleStepWorldScratch[0] = targetWorld;
-                    view.MoveAlongWorldPath(_singleStepWorldScratch, ExploreStepDurationSeconds);
+                    view.MoveAlongWorldPath(_singleStepWorldScratch, GetExploreStepDuration());
                 }
                 else
                 {
@@ -2171,6 +2577,7 @@ namespace Realmz.Game
             {
                 _exploreHoverDirty = true;
             }
+            worldRenderer?.SetScenarioEventMarkers(ExploreSession.GetActiveEventsOnCurrentMap());
             RefreshContextualExplorePoi();
             RefreshNpcPrompts();
             hudController?.RefreshExploreHud(
@@ -2434,8 +2841,9 @@ namespace Realmz.Game
 
                 float t = count > 1 ? i / (float)(count - 1) : 0.5f;
                 float angle = Mathf.Lerp(160f, 20f, t) * Mathf.Deg2Rad;
-                float wx = Mathf.Clamp(campCenter.x + Mathf.Cos(angle) * CampSemicircleRadius, 0.25f, map.Width - 0.25f);
-                float wz = Mathf.Clamp(campCenter.z + Mathf.Sin(angle) * CampSemicircleRadius, -map.Height + 0.25f, -0.25f);
+                float campRadius = GetCampSemicircleRadius();
+                float wx = Mathf.Clamp(campCenter.x + Mathf.Cos(angle) * campRadius, 0.25f, map.Width - 0.25f);
+                float wz = Mathf.Clamp(campCenter.z + Mathf.Sin(angle) * campRadius, -map.Height + 0.25f, -0.25f);
 
                 CartographyWorldData.WorldToGrid(new Vector3(wx, 0f, wz), out int gx, out int gy);
                 gx = Mathf.Clamp(gx, 0, map.Width - 1);
@@ -2702,6 +3110,8 @@ namespace Realmz.Game
                 initialWeather: restored.Weather,
                 balanceOverrides: activeOverrides,
                 initialWorldClockMinutes: restoredMinutes);
+            ExploreSession.ClearAndRestoreScenarioFlags(restored.ScenarioFlags);
+            ExploreSession.QuestJournal.RestoreSnapshot(restored.QuestJournal.ExportSnapshot());
 
             if (ExploreSession.FogMaps != null)
             {
@@ -3096,6 +3506,135 @@ namespace Realmz.Game
             }
         }
 
+        private void HandleToggleQuestJournal()
+        {
+            audioDirector?.PlayUiClick();
+            hudController?.ToggleQuestJournalModal(session: ExploreSession, bundle: Bundle);
+        }
+
+        private void HandleAcceptStoryQuest()
+        {
+            if (ExploreSession == null)
+            {
+                return;
+            }
+
+            ExploreSession.QuestJournal.AcceptStoryQuest();
+            audioDirector?.PlayUiClick();
+            worldRenderer?.SetScenarioEventMarkers(ExploreSession.GetActiveEventsOnCurrentMap());
+            RefreshContextualExplorePoi();
+            hudController?.RefreshExploreHud(ExploreSession, Bundle, null, null, 0, string.Empty, false, _lastContextPoiLabel);
+            hudController?.RefreshQuestJournalModal(ExploreSession, Bundle);
+            hudController?.ShowToast("Quest Accepted: Shadow Beneath Bywater", 2.4f);
+        }
+
+        private void HandleTurnInStoryQuest()
+        {
+            if (ExploreSession == null)
+            {
+                return;
+            }
+
+            bool ok = ExploreSession.QuestJournal.TryTurnInStoryQuest(ExploreSession.Party, Bundle?.Items, out string msg);
+            if (ok)
+            {
+                audioDirector?.PlayCoin();
+                worldRenderer?.SetScenarioEventMarkers(ExploreSession.GetActiveEventsOnCurrentMap());
+                RefreshContextualExplorePoi();
+                hudController?.RefreshExploreHud(ExploreSession, Bundle, null, null, 0, string.Empty, false, _lastContextPoiLabel);
+                hudController?.RefreshQuestJournalModal(ExploreSession, Bundle);
+                hudController?.ShowToast(msg, 2.8f);
+            }
+            else
+            {
+                audioDirector?.PlayErrorThud();
+                hudController?.ShowToast(msg, 2.4f);
+            }
+        }
+
+        private void HandleAcceptBounty(string questId)
+        {
+            if (ExploreSession == null)
+            {
+                return;
+            }
+
+            ExploreSession.QuestJournal.AcceptBounty(questId);
+            audioDirector?.PlayUiClick();
+            hudController?.RefreshExploreHud(ExploreSession, Bundle, null, null, 0, string.Empty, false, _lastContextPoiLabel);
+            hudController?.RefreshQuestJournalModal(ExploreSession, Bundle);
+            hudController?.ShowToast("Notice Board Bounty accepted!", 2.2f);
+        }
+
+        private void HandleTurnInBounty(string questId)
+        {
+            if (ExploreSession == null)
+            {
+                return;
+            }
+
+            bool ok = ExploreSession.QuestJournal.TryTurnInBounty(questId, ExploreSession.Party, Bundle?.Items, out string msg);
+            if (ok)
+            {
+                audioDirector?.PlayCoin();
+                hudController?.RefreshExploreHud(ExploreSession, Bundle, null, null, 0, string.Empty, false, _lastContextPoiLabel);
+                hudController?.RefreshQuestJournalModal(ExploreSession, Bundle);
+                hudController?.ShowToast(msg, 2.8f);
+            }
+            else
+            {
+                audioDirector?.PlayErrorThud();
+                hudController?.ShowToast(msg, 2.4f);
+            }
+        }
+
+        private void RecordVictoryQuestProgress(TacticalCombatSession session)
+        {
+            if (_recordedQuestKillsForBattle || session == null || ExploreSession == null)
+            {
+                return;
+            }
+
+            _recordedQuestKillsForBattle = true;
+            bool defeatedCryptLord = false;
+            List<string> readyTitles = new List<string>();
+            HashSet<string> readySeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < session.Combatants.Count; i++)
+            {
+                CombatantState unit = session.Combatants[i];
+                if (unit.Side != CombatSide.Monster || unit.IsAlive)
+                {
+                    continue;
+                }
+
+                string monsterKey = !string.IsNullOrWhiteSpace(unit.Name) ? unit.Name : unit.Id;
+                IReadOnlyList<string> newlyReady = ExploreSession.QuestJournal.RecordMonsterKill(monsterKey);
+                for (int r = 0; r < newlyReady.Count; r++)
+                {
+                    if (readySeen.Add(newlyReady[r]))
+                    {
+                        readyTitles.Add(newlyReady[r]);
+                    }
+                }
+
+                if (unit.Id.IndexOf("crypt_lord", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    defeatedCryptLord = true;
+                }
+            }
+
+            if (defeatedCryptLord)
+            {
+                ExploreSession.SetScenarioFlag("crypt_lord_defeated");
+                hudController?.ShowToast("Crypt Lord defeated! Return to Magistrate (16, 8) to claim your reward.", 3.2f);
+            }
+            else if (readyTitles.Count > 0)
+            {
+                hudController?.ShowToast("Bounty Ready to Turn In: " + string.Join(", ", readyTitles), 3.0f);
+            }
+        }
+
         private void HandleQuitToDesktop()
         {
             audioDirector?.PlayUiClick();
@@ -3113,6 +3652,7 @@ namespace Realmz.Game
             int rewardBonusPercent = -1,
             bool startInDeployment = true)
         {
+            _recordedQuestKillsForBattle = false;
             if (monstersToSpawn == null || monstersToSpawn.Count == 0)
             {
                 monstersToSpawn = SelectSkirmishMonsters(ExploreSession.CurrentMap.IsDungeon);
@@ -3314,7 +3854,9 @@ namespace Realmz.Game
             _pendingQuickResolveVictorySession = null;
             _activeCombatMode = CombatActionMode.Smart;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
             _selectedSpellId = -1;
+            _selectedClassSkillId = string.Empty;
             _hoveredCombatUnitId = null;
             _hoveredRimUnitId = null;
             _selectedDeploymentHeroId = null;
@@ -3636,15 +4178,58 @@ namespace Realmz.Game
             }
         }
 
+        private void PrewarmCombatUnitViewPool(int count)
+        {
+            if (!Application.isPlaying || count <= 0)
+            {
+                return;
+            }
+
+            if (_combatUnitPoolContainer == null)
+            {
+                GameObject poolGo = new GameObject("CombatUnitPool");
+                poolGo.transform.SetParent(transform, false);
+                _combatUnitPoolContainer = poolGo.transform;
+            }
+
+            TMP_FontAsset font = assetCatalog != null ? assetCatalog.uiFont : null;
+            for (int i = _combatUnitViewPool.Count; i < count; i++)
+            {
+                GameObject go = new GameObject($"PooledCombatUnit_{i}");
+                go.transform.SetParent(_combatUnitPoolContainer, false);
+                BywaterUnitView view = go.AddComponent<BywaterUnitView>();
+                view.PrewarmHierarchy(font);
+                go.SetActive(false);
+                _combatUnitViewPool.Push(view);
+            }
+        }
+
+        private BywaterUnitView AcquireCombatUnitView(string unitId)
+        {
+            while (_combatUnitViewPool.Count > 0)
+            {
+                BywaterUnitView pooled = _combatUnitViewPool.Pop();
+                if (pooled != null)
+                {
+                    pooled.gameObject.name = $"Unit_{unitId}";
+                    pooled.transform.SetParent(_unitsContainer, false);
+                    pooled.gameObject.SetActive(true);
+                    return pooled;
+                }
+            }
+
+            GameObject go = new GameObject($"Unit_{unitId}");
+            go.transform.SetParent(_unitsContainer, false);
+            return go.AddComponent<BywaterUnitView>();
+        }
+
         private void SpawnCombatUnitViews()
         {
             TMP_FontAsset font = assetCatalog != null ? assetCatalog.uiFont : null;
             for (int i = 0; i < CombatSession.Combatants.Count; i++)
             {
                 CombatantState c = CombatSession.Combatants[i];
-                GameObject go = new GameObject($"Unit_{c.Id}");
-                go.transform.SetParent(_unitsContainer, false);
-                BywaterUnitView view = go.AddComponent<BywaterUnitView>();
+                BywaterUnitView view = AcquireCombatUnitView(c.Id);
 
                 Material mat = null;
                 Color ringColor = c.Side == CombatSide.Hero ? HeroRingColor : MonsterRingColor;
@@ -3695,7 +4280,18 @@ namespace Realmz.Game
                 {
                     if (Application.isPlaying)
                     {
-                        Destroy(view.gameObject);
+                        if (_combatUnitPoolContainer == null)
+                        {
+                            GameObject poolGo = new GameObject("CombatUnitPool");
+                            poolGo.transform.SetParent(transform, false);
+                            _combatUnitPoolContainer = poolGo.transform;
+                        }
+
+                        view.CompleteActiveAnimationsImmediate();
+                        view.ShowHoverRim(false, default);
+                        view.gameObject.SetActive(false);
+                        view.transform.SetParent(_combatUnitPoolContainer, false);
+                        _combatUnitViewPool.Push(view);
                     }
                     else
                     {
@@ -3735,6 +4331,38 @@ namespace Realmz.Game
                 view.UpdateStats(c.Hp, c.MaxHp, c.Sp, c.MaxSp, badge, isHighlighted, c.IsAlive);
                 view.UpdateConditionBadgeIcon(ResolveUnitConditionBadgeSprite(c));
                 UpdateCombatUnitStanceAura(c, view);
+                if (c.Side == CombatSide.Monster)
+                {
+                    List<string> discoveredTags = new List<string>(c.DiscoveredWeaknesses.Count);
+                    for (int w = 0; w < c.Weaknesses.Count; w++)
+                    {
+                        CombatDamageTag tag = c.Weaknesses[w];
+                        if (c.DiscoveredWeaknesses.Contains(tag))
+                        {
+                            discoveredTags.Add(tag.ToString());
+                        }
+                    }
+                    foreach (CombatDamageTag extraTag in c.DiscoveredWeaknesses)
+                    {
+                        string extraName = extraTag.ToString();
+                        if (!discoveredTags.Contains(extraName))
+                        {
+                            discoveredTags.Add(extraName);
+                        }
+                    }
+
+                    view.SetBreakAndWeaknessState(
+                        c.CurrentShields,
+                        c.MaxShields,
+                        c.IsBroken,
+                        discoveredTags,
+                        c.Weaknesses.Count,
+                        c.HasActiveTelegraph ? c.TelegraphedSkillName : string.Empty);
+                }
+                else
+                {
+                    view.SetBreakAndWeaknessState(0, 0, false, Array.Empty<string>(), 0, string.Empty);
+                }
             }
         }
 
@@ -3933,7 +4561,31 @@ namespace Realmz.Game
             SyncAllCombatUnitViews();
             RefreshUnitNameplates();
             Vector3 actorWorld = GridToWorldAtElevation(LocalToWorld(actor.Position));
-            if (cameraRig != null && !cameraRig.IsWorldPointInSafeViewport(actorWorld))
+            if (actor.Side == CombatSide.Hero && actor.IsConscious)
+            {
+                if (cameraRig != null && !cameraRig.HasManualPanOffset)
+                {
+                    CollectActiveUnitWorldPositions(_treeFadePositionsScratch);
+                    bool anyOutOfSafeViewport = false;
+                    for (int i = 0; i < _treeFadePositionsScratch.Count; i++)
+                    {
+                        Vector3 foot = _treeFadePositionsScratch[i];
+                        Vector3 head = foot + Vector3.up * 1.55f;
+                        if (!cameraRig.IsWorldPointInSafeViewport(foot) ||
+                            !cameraRig.IsWorldPointInSafeViewport(head))
+                        {
+                            anyOutOfSafeViewport = true;
+                            break;
+                        }
+                    }
+
+                    if (anyOutOfSafeViewport)
+                    {
+                        cameraRig.FrameCombatantsInSafeViewport(_treeFadePositionsScratch, immediate: true);
+                    }
+                }
+            }
+            else if (cameraRig != null && !cameraRig.IsWorldPointInSafeViewport(actorWorld))
             {
                 cameraRig.EnsureWorldPointVisible(actorWorld);
             }
@@ -4000,6 +4652,7 @@ namespace Realmz.Game
 
             _activeCombatMode = CombatActionMode.Smart;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
 
             if (actor.SpellIds.Count > 0 && !ContainsInt(actor.SpellIds, _selectedSpellId))
             {
@@ -4023,10 +4676,10 @@ namespace Realmz.Game
                    CombatSession.CurrentActor.Side == CombatSide.Monster)
             {
                 CombatantState monster = CombatSession.CurrentActor;
-                float delay = SpeedDelays[_speedIndex];
+                float delay = GetSpeedDelay(_speedIndex);
                 if (delay > 0.001f)
                 {
-                    float flashDuration = Mathf.Min(EnemyIntentFlashSeconds, delay);
+                    float flashDuration = Mathf.Min(GetEnemyIntentFlashSeconds(), delay);
                     float leadIn = Mathf.Max(0f, delay - flashDuration);
                     if (leadIn > 0.001f)
                     {
@@ -4107,6 +4760,7 @@ namespace Realmz.Game
                 }
 
                 ApplyMonsterActionJuice(monster, res, oldHps);
+                ApplyWeaknessAndBreakFeedback(res, oldHps);
                 SyncDestructibleArenaProps();
                 ShowHpDeltaFloatingText(oldHps);
                 SyncAllCombatUnitViews();
@@ -4143,7 +4797,7 @@ namespace Realmz.Game
                    CombatSession.CurrentActor != null &&
                    CombatSession.CurrentActor.Side == CombatSide.Hero)
             {
-                float delay = SpeedDelays[_speedIndex];
+                float delay = GetSpeedDelay(_speedIndex);
                 if (delay > 0.001f)
                 {
                     yield return new WaitForSeconds(delay);
@@ -4202,6 +4856,7 @@ namespace Realmz.Game
                 }
 
                 ApplyHeroAutoActionJuice(hero, res, oldHps);
+                ApplyWeaknessAndBreakFeedback(res, oldHps);
                 SyncDestructibleArenaProps();
                 ShowHpDeltaFloatingText(oldHps);
                 SyncAllCombatUnitViews();
@@ -4750,13 +5405,16 @@ namespace Realmz.Game
             SetHoveredCombatUnitRim(hoveredUnit);
             RefreshUnitNameplates();
 
-            string hoveredEnemyIntentLine = string.Empty;
+            string hoveredEnemyIntentLine = hoveredUnit != null && hoveredUnit.Side == CombatSide.Monster
+                ? BuildEnemyBreakWeaknessTooltipBlock(hoveredUnit)
+                : string.Empty;
             if (hoveredUnit != null &&
                 hoveredUnit.Side == CombatSide.Monster &&
                 (_activeCombatMode == CombatActionMode.Smart ||
                  _activeCombatMode == CombatActionMode.Melee ||
                  _activeCombatMode == CombatActionMode.Ranged ||
-                 _activeCombatMode == CombatActionMode.Shove))
+                 _activeCombatMode == CombatActionMode.Shove ||
+                 _activeCombatMode == CombatActionMode.ClassSkill))
             {
                 gridOverlays?.SetHoveredAttackTarget(LocalToWorld(hoveredUnit.Position));
             }
@@ -4993,13 +5651,84 @@ namespace Realmz.Game
                     string condText = preview.ConditionTags.Count > 0 ? string.Join(", ", preview.ConditionTags) : "None";
                     string powerTag = preview.PowerLevel > 1 ? $" [{preview.PowerLevel}x]" : string.Empty;
                     string statusLine = preview.CanExecute ? $"Cost: Main Action | READY TO CAST (Click to fire)" : $"Blocked: {preview.Reason}";
+                    string enemyInspect = string.IsNullOrEmpty(hoveredEnemyIntentLine) ? string.Empty : $"\n{hoveredEnemyIntentLine}";
                     hudController?.SetCombatTooltip(
                         $"Spell: {spell.Name}{powerTag} (Action | {preview.SpCost} SP)",
                         $"Cost: Main Action   |   Mana: {preview.SpCost} SP   |   Power: {preview.PowerLevel}x\n" +
                         $"Effect ({spell.EffectKind}): {preview.MinAmount} - {preview.MaxAmount}\n" +
                         $"Save%: {preview.SaveChancePct}%\n" +
                         $"AoE Hits: {preview.AoeFootprint.AffectedEnemyIds.Count} Foe(s) vs {preview.AoeFootprint.AffectedAllyIds.Count} Ally(s)\n" +
-                        $"Tags: {condText}\n\n{statusLine}");
+                        $"Tags: {condText}{enemyInspect}\n\n{statusLine}");
+                    break;
+                }
+
+                case CombatActionMode.ClassSkill:
+                {
+                    ClassSkillDefinition skill = ClassSkillCatalog.GetById(_selectedClassSkillId);
+                    if (skill == null)
+                    {
+                        if (!_isHoveringHotbarUi)
+                        {
+                            hudController?.SetCombatTooltip("Class Skill Mode", "Select a class skill from the skills bar.");
+                        }
+                        break;
+                    }
+
+                    ClassSkillPreview preview = CombatSession.PreviewClassSkill(actor.Id, skill.SkillId, localCoord);
+                    bool hasLos = true;
+                    if (skill.MaxRange > 1 && localCoord != actor.Position)
+                    {
+                        LosResult skillLos = CombatSession.CheckLineOfSight(actor.Position, localCoord, includeSteamObscuration: false);
+                        hasLos = skillLos.Kind != LosKind.Blocked;
+                        gridOverlays?.SetLosPreview(
+                            OffsetLosResult(skillLos),
+                            LocalToWorld(actor.Position),
+                            LocalToWorld(localCoord),
+                            hasDisadvantagePenalty: false);
+                    }
+
+                    List<GridCoord> worldTiles = new List<GridCoord>(preview.AffectedTiles.Count);
+                    for (int i = 0; i < preview.AffectedTiles.Count; i++)
+                    {
+                        worldTiles.Add(LocalToWorld(preview.AffectedTiles[i]));
+                    }
+                    HashSet<GridCoord> allyWorld = new HashSet<GridCoord>();
+                    HashSet<GridCoord> enemyWorld = new HashSet<GridCoord>();
+                    for (int i = 0; i < preview.AffectedUnitIds.Count; i++)
+                    {
+                        CombatantState u = CombatSession.GetCombatant(preview.AffectedUnitIds[i]);
+                        if (u == null) continue;
+                        if (u.Side == actor.Side) allyWorld.Add(LocalToWorld(u.Position));
+                        else enemyWorld.Add(LocalToWorld(u.Position));
+                    }
+
+                    bool isBeneficial = skill.TargetMode == ClassSkillTargetMode.Self ||
+                                        skill.TargetMode == ClassSkillTargetMode.SingleAlly;
+                    bool inRange = actor.Position.ChebyshevDistance(localCoord) >= skill.MinRange &&
+                                   actor.Position.ChebyshevDistance(localCoord) <= skill.MaxRange;
+                    SpellAoeFootprint skillFootprint = new SpellAoeFootprint(
+                        inRange,
+                        LocalToWorld(localCoord),
+                        worldTiles,
+                        Array.Empty<string>(),
+                        Array.Empty<string>(),
+                        Array.Empty<GridCoord>(),
+                        hasLos);
+                    gridOverlays?.SetSpellAoeFootprint(skillFootprint, allyWorld, enemyWorld, isBeneficial);
+
+                    string spPart = skill.SpCost > 0 ? $" | {skill.SpCost} SP" : string.Empty;
+                    string dicePart = !string.IsNullOrWhiteSpace(skill.EffectDice) ? $"   |   Dice: {skill.EffectDice}" : string.Empty;
+                    string shieldPart = skill.ShieldDamageBonus > 0 ? $"\nShield Break: +{skill.ShieldDamageBonus} extra ({1 + skill.ShieldDamageBonus} on Weakness)" : string.Empty;
+                    string enemyInspect = string.IsNullOrEmpty(hoveredEnemyIntentLine) ? string.Empty : $"\n{hoveredEnemyIntentLine}";
+                    string statusLine = preview.CanExecute ? $"READY (Click to execute {skill.Name})" : $"Blocked: {preview.Reason}";
+                    hudController?.SetCombatHoverPreview(
+                        $"Skill: {skill.Name} [{skill.ApCost} AP{spPart}]",
+                        $"Tag: {skill.DamageTag}{dicePart}   |   Targets: {preview.AffectedUnitIds.Count}" +
+                        shieldPart +
+                        $"\n{skill.Description}" +
+                        enemyInspect +
+                        $"\n\n{statusLine}",
+                        null);
                     break;
                 }
 
@@ -5211,6 +5940,7 @@ namespace Realmz.Game
                         // Bug #5: clicking an empty reachable tile in Melee mode exits Melee and walks there.
                         _activeCombatMode = CombatActionMode.Smart;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
                         CombatActionResult moveRes = ExecuteCombatMoveStep(actor, localCoord);
                         if (!moveRes.Success)
                         {
@@ -5437,6 +6167,19 @@ namespace Realmz.Game
                     FinishPlayerCombatAction(res, oldHps);
                     break;
                 }
+
+                case CombatActionMode.ClassSkill:
+                {
+                    ClassSkillDefinition skill = ClassSkillCatalog.GetById(_selectedClassSkillId);
+                    if (skill == null)
+                    {
+                        hudController?.ShowToast("Select a class skill first.", 1.6f);
+                        return;
+                    }
+
+                    ExecuteAndPresentClassSkill(actor, skill, localCoord);
+                    break;
+                }
             }
         }
 
@@ -5524,6 +6267,7 @@ namespace Realmz.Game
             }
 
             ShowHpDeltaFloatingText(oldHps, skipCritTargetId);
+            ApplyWeaknessAndBreakFeedback(res, oldHps, skipCritTargetId);
             SyncDestructibleArenaProps();
             SyncAllCombatUnitViews();
 
@@ -5538,15 +6282,23 @@ namespace Realmz.Game
             CombatantState actor = CombatSession.CurrentActor;
             if (actor != null)
             {
-                if (_activeCombatMode == CombatActionMode.Melee && !actor.Economy.HasSlot(CombatActionSlot.MainAction))
+                if (_activeCombatMode == CombatActionMode.ClassSkill)
+                {
+                    _activeCombatMode = CombatActionMode.Smart;
+                    _selectedClassSkillId = string.Empty;
+                    _selectedSpellPowerLevel = 1;
+                }
+                else if (_activeCombatMode == CombatActionMode.Melee && !actor.Economy.HasSlot(CombatActionSlot.MainAction))
                 {
                     _activeCombatMode = CombatActionMode.Smart;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
                 }
                 else if (_activeCombatMode == CombatActionMode.Ranged && !actor.Economy.HasSlot(CombatActionSlot.MainAction))
                 {
                     _activeCombatMode = CombatActionMode.Smart;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
                 }
                 else if (_activeCombatMode == CombatActionMode.Spell)
                 {
@@ -5608,6 +6360,10 @@ namespace Realmz.Game
             {
                 _selectedSpellPowerLevel = 1;
             }
+            if (mode != CombatActionMode.ClassSkill)
+            {
+                _selectedClassSkillId = string.Empty;
+            }
 
             RefreshCombatStaticOverlays(actor);
             _combatHoverDirty = true;
@@ -5639,10 +6395,295 @@ namespace Realmz.Game
 
             _selectedSpellId = spellId;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
             _activeCombatMode = CombatActionMode.Spell;
             RefreshCombatStaticOverlays(CombatSession?.CurrentActor);
             _combatHoverDirty = true;
             RefreshCombatHudState();
+        }
+
+        private void HandleClassSkillSelected(string skillId)
+        {
+            if (!_isInCombat || CombatSession == null || CombatSession.Outcome != CombatOutcome.InProgress || _autoCombatEnabled)
+            {
+                return;
+            }
+
+            CombatantState actor = CombatSession.CurrentActor;
+            ClassSkillDefinition skill = ClassSkillCatalog.GetById(skillId);
+            if (actor == null || actor.Side != CombatSide.Hero || !actor.IsConscious || skill == null)
+            {
+                return;
+            }
+
+            int cd = actor.SkillCooldowns.TryGetValue(skill.SkillId, out int rem) ? rem : 0;
+            if (cd > 0)
+            {
+                audioDirector?.PlayErrorThud();
+                hudController?.ShowToast($"{skill.Name} is on cooldown ({cd} round(s) remaining).", 1.8f);
+                return;
+            }
+
+            if (actor.Sp < skill.SpCost)
+            {
+                audioDirector?.PlayErrorThud();
+                hudController?.ShowToast($"{actor.Name} needs {skill.SpCost} SP for {skill.Name}.", 1.8f);
+                return;
+            }
+
+            bool hasAp = actor.Economy.UsesApForActions
+                ? actor.Economy.HasApFor(skill.ApCost)
+                : actor.Economy.HasSlot(skill.ApCost <= 2 ? CombatActionSlot.BonusAction : CombatActionSlot.MainAction);
+            if (!hasAp)
+            {
+                audioDirector?.PlayErrorThud();
+                hudController?.ShowToast($"{actor.Name} needs {skill.ApCost} AP for {skill.Name}.", 1.8f);
+                return;
+            }
+
+            if (skill.TargetMode == ClassSkillTargetMode.Self)
+            {
+                audioDirector?.PlayUiClick();
+                ExecuteAndPresentClassSkill(actor, skill, actor.Position);
+                return;
+            }
+
+            audioDirector?.PlayUiClick();
+            if (_activeCombatMode == CombatActionMode.ClassSkill &&
+                string.Equals(_selectedClassSkillId, skill.SkillId, StringComparison.OrdinalIgnoreCase))
+            {
+                _activeCombatMode = CombatActionMode.Smart;
+                _selectedClassSkillId = string.Empty;
+                RefreshCombatStaticOverlays(actor);
+                _combatHoverDirty = true;
+                hudController?.ClearCombatHoverPreview();
+                RefreshCombatHudState();
+                return;
+            }
+
+            _selectedClassSkillId = skill.SkillId;
+            _selectedSpellPowerLevel = 1;
+            _activeCombatMode = CombatActionMode.ClassSkill;
+            RefreshCombatStaticOverlays(actor);
+            _combatHoverDirty = true;
+            hudController?.SetCombatTooltip(
+                $"Skill: {skill.Name}",
+                $"Tag: {skill.DamageTag} | Range {skill.MinRange}-{skill.MaxRange}\n{skill.Description}\n\nClick target, or Right-Click / [Esc] to cancel.");
+            RefreshCombatHudState();
+        }
+
+        private void ExecuteAndPresentClassSkill(CombatantState actor, ClassSkillDefinition skill, GridCoord targetCoord)
+        {
+            if (CombatSession == null || actor == null || skill == null)
+            {
+                return;
+            }
+
+            Dictionary<string, int> oldHps = CaptureCombatantHps();
+            CombatActionResult res = CombatSession.ExecuteClassSkill(actor.Id, skill.SkillId, targetCoord);
+            if (!res.Success)
+            {
+                audioDirector?.PlayErrorThud();
+                hudController?.ShowToast(res.Message, 2.0f);
+                return;
+            }
+
+            Vector3 startWorld = GridToWorldAtElevation(LocalToWorld(actor.Position));
+            Vector3 targetWorld = GridToWorldAtElevation(LocalToWorld(targetCoord));
+            bool isSpellStyle = skill.DamageTag == CombatDamageTag.Holy ||
+                                skill.DamageTag == CombatDamageTag.Cold ||
+                                skill.DamageTag == CombatDamageTag.Electric ||
+                                skill.DamageTag == CombatDamageTag.Magic ||
+                                skill.DamageTag == CombatDamageTag.Heat;
+            if (isSpellStyle)
+            {
+                string spellAudio = skill.DamageTag switch
+                {
+                    CombatDamageTag.Cold => "cold",
+                    CombatDamageTag.Electric => "lightning",
+                    CombatDamageTag.Heat => "fire",
+                    _ => skill.TargetMode == ClassSkillTargetMode.SingleAlly ? "heal" : "magic"
+                };
+                audioDirector?.PlaySpell(spellAudio);
+            }
+            else
+            {
+                audioDirector?.PlayAttack(isRanged: skill.MaxRange > 1, isCrit: false);
+            }
+
+            if (gridOverlays != null)
+            {
+                string vfxKey = skill.DamageTag switch
+                {
+                    CombatDamageTag.Heat => "fireball_impact",
+                    CombatDamageTag.Cold => "ice_shard",
+                    CombatDamageTag.Electric => "lightning_bolt",
+                    CombatDamageTag.Holy => skill.TargetMode == ClassSkillTargetMode.SingleAlly ? "heal_sparkle" : "magic_bolt",
+                    CombatDamageTag.Pierce => skill.MaxRange > 1 ? "arrow_bolt" : "slash_arc",
+                    _ => skill.TargetMode == ClassSkillTargetMode.Self ? "heal_sparkle" : "slash_arc"
+                };
+                gridOverlays.PlayCombatVfx(vfxKey, startWorld, targetWorld, isProjectile: skill.MaxRange > 1 && targetCoord != actor.Position);
+            }
+
+            if (_combatUnitViews.TryGetValue(actor.Id, out BywaterUnitView casterView) && casterView != null)
+            {
+                if (targetCoord != actor.Position)
+                {
+                    casterView.PlayAttackLunge(targetWorld, 0.28f, 0.08f);
+                }
+                else
+                {
+                    casterView.PlayHealPulse();
+                }
+                casterView.ShowArcingFloatingText(skill.Name.ToUpperInvariant(), BywaterUiHelpers.BrassHighlight, isCrit: false);
+            }
+
+            int damagedCount = 0;
+            string firstDamagedId = null;
+            for (int i = 0; i < CombatSession.Combatants.Count; i++)
+            {
+                CombatantState c = CombatSession.Combatants[i];
+                if (!oldHps.TryGetValue(c.Id, out int before))
+                {
+                    continue;
+                }
+
+                if (c.Hp < before)
+                {
+                    damagedCount++;
+                    if (firstDamagedId == null) firstDamagedId = c.Id;
+                    if (_combatUnitViews.TryGetValue(c.Id, out BywaterUnitView v) && v != null)
+                    {
+                        v.PlayHitFlash(0.055f);
+                    }
+                    if (!isSpellStyle && skill.MaxRange <= 1)
+                    {
+                        GetOrEnsureVfxDirector()?.PlayMeleeHitSpark(GridToWorldAtElevation(LocalToWorld(c.Position)), isCrit: false);
+                    }
+                }
+                else if (c.Hp > before)
+                {
+                    if (_combatUnitViews.TryGetValue(c.Id, out BywaterUnitView healView) && healView != null)
+                    {
+                        healView.PlayHealPulse();
+                    }
+                    GetOrEnsureVfxDirector()?.PlayHealBurst(GridToWorldAtElevation(LocalToWorld(c.Position)));
+                }
+            }
+
+            if (damagedCount > 0)
+            {
+                cameraRig?.PlayImpactImpulse(0.16f, 0.16f, targetWorld - startWorld);
+                TriggerHitStop(0.045f);
+            }
+
+            CombatantState targetUnit = GetLivingUnitAt(targetCoord);
+            string primaryTargetId = targetUnit != null ? targetUnit.Id : firstDamagedId;
+            FinishPlayerCombatAction(res, oldHps, skipCritTargetId: null);
+            if (!string.IsNullOrEmpty(primaryTargetId) && res.HitWeakness && !res.TriggeredBreak)
+            {
+                // Already handled by ApplyWeaknessAndBreakFeedback inside FinishPlayerCombatAction;
+                // nothing extra needed here.
+            }
+        }
+
+        private void ApplyWeaknessAndBreakFeedback(CombatActionResult res, Dictionary<string, int> oldHps, string preferredTargetId = null)
+        {
+            if (res == null || !res.Success || CombatSession == null)
+            {
+                return;
+            }
+
+            if (!res.HitWeakness && !res.TriggeredBreak)
+            {
+                return;
+            }
+
+            string resolvedTargetId = !string.IsNullOrEmpty(res.BrokenTargetId) ? res.BrokenTargetId : preferredTargetId;
+            if (string.IsNullOrEmpty(resolvedTargetId) && oldHps != null)
+            {
+                for (int i = 0; i < CombatSession.Combatants.Count; i++)
+                {
+                    CombatantState c = CombatSession.Combatants[i];
+                    if (c.Side == CombatSide.Monster && oldHps.TryGetValue(c.Id, out int before) && c.Hp < before)
+                    {
+                        resolvedTargetId = c.Id;
+                        break;
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(resolvedTargetId) && CombatSession.CurrentActor != null)
+            {
+                resolvedTargetId = ResolveLastLogTargetCombatant(CombatSession.CurrentActor.Id)?.Id;
+            }
+
+            BywaterUnitView targetView = !string.IsNullOrEmpty(resolvedTargetId) &&
+                                         _combatUnitViews.TryGetValue(resolvedTargetId, out BywaterUnitView tv)
+                ? tv
+                : null;
+
+            if (res.HitWeakness)
+            {
+                audioDirector?.PlayWeaknessHit();
+                targetView?.PlayWeaknessFlash();
+                targetView?.ShowArcingFloatingText("WEAK!", BywaterUiHelpers.BrassHighlight, isCrit: false);
+            }
+
+            if (res.TriggeredBreak)
+            {
+                audioDirector?.PlayShieldBreak();
+                targetView?.PlayShieldBreakEffect();
+                targetView?.ShowArcingFloatingText("SHIELD BREAK!", new Color(1.0f, 0.78f, 0.20f, 1f), isCrit: true);
+                if (res.InterruptedTelegraph)
+                {
+                    targetView?.ShowArcingFloatingText("INTERRUPTED!", BywaterUiHelpers.InfoCyan, isCrit: true);
+                }
+
+                CombatantState brokenUnit = !string.IsNullOrEmpty(resolvedTargetId)
+                    ? CombatSession.GetCombatant(resolvedTargetId)
+                    : null;
+                if (brokenUnit != null)
+                {
+                    Vector3 breakWorld = GridToWorldAtElevation(LocalToWorld(brokenUnit.Position));
+                    cameraRig?.PlayFocusBeat(breakWorld, -1.5f, 0.35f);
+                }
+                TriggerHitStop(0.065f);
+            }
+        }
+
+        private static string BuildEnemyBreakWeaknessTooltipBlock(CombatantState enemy)
+        {
+            if (enemy == null || enemy.Side != CombatSide.Monster)
+            {
+                return string.Empty;
+            }
+
+            List<string> lines = new List<string>(3);
+            if (enemy.MaxShields > 0)
+            {
+                lines.Add(enemy.IsBroken
+                    ? "Shields: BROKEN! (Staggered)"
+                    : $"Shields: {enemy.CurrentShields}/{enemy.MaxShields}");
+            }
+
+            if (enemy.Weaknesses != null && enemy.Weaknesses.Count > 0)
+            {
+                List<string> weakLabels = new List<string>(enemy.Weaknesses.Count);
+                for (int i = 0; i < enemy.Weaknesses.Count; i++)
+                {
+                    CombatDamageTag tag = enemy.Weaknesses[i];
+                    weakLabels.Add(enemy.DiscoveredWeaknesses.Contains(tag) ? tag.ToString() : "?");
+                }
+                lines.Add("Weak: " + string.Join(", ", weakLabels));
+            }
+
+            if (enemy.HasActiveTelegraph)
+            {
+                lines.Add($"! Intent: {enemy.TelegraphedSkillName}");
+            }
+
+            return lines.Count > 0 ? string.Join("\n", lines) : string.Empty;
         }
 
         private void HandleSpellPowerLevelSelected(int powerLevel)
@@ -5719,6 +6760,7 @@ namespace Realmz.Game
 
                 _activeCombatMode = CombatActionMode.Smart;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
                 RefreshCombatStaticOverlays(actor);
                 _combatHoverDirty = true;
                 SyncAllCombatUnitViews();
@@ -5759,6 +6801,7 @@ namespace Realmz.Game
                 {
                     _activeCombatMode = CombatActionMode.Smart;
             _selectedSpellPowerLevel = 1;
+            _selectedClassSkillId = string.Empty;
                 }
 
                 if (!TryAutoEndTurnIfExhausted(actor))
@@ -5855,6 +6898,7 @@ namespace Realmz.Game
 
                 ExploreSession?.SyncAfterCombat(CombatSession, floorDeadToOne: true);
                 ExploreSession?.Party?.AddPartyFatigue(12.0);
+                RecordVictoryQuestProgress(CombatSession);
 
                 audioDirector?.PlayMusic("treasure", 0.7f);
                 audioDirector?.PlayCoin();
@@ -5921,6 +6965,10 @@ namespace Realmz.Game
             {
                 ExploreSession?.SyncAfterCombat(CombatSession, floorDeadToOne: true);
                 ExploreSession?.Party?.AddPartyFatigue(12.0);
+                if (CombatSession.Outcome == CombatOutcome.Victory)
+                {
+                    RecordVictoryQuestProgress(CombatSession);
+                }
             }
 
             UnsubscribeCombatEvents();
@@ -6106,7 +7154,8 @@ namespace Realmz.Game
                 _activeCombatMode,
                 _selectedSpellId,
                 SpeedLabels[_speedIndex],
-                _selectedSpellPowerLevel);
+                _selectedSpellPowerLevel,
+                _selectedClassSkillId);
         }
 
         private void TriggerHitStop(float durationSeconds)
@@ -6645,6 +7694,8 @@ namespace Realmz.Game
                     return "Ranged Mode - Click enemy in LOS to shoot, or Right-Click / [Esc] / click button again to cancel.";
                 case CombatActionMode.Spell:
                     return "Spell Mode - Hover arena to preview AoE & Save%, click to cast, or Right-Click / [Esc] to cancel.";
+                case CombatActionMode.ClassSkill:
+                    return "Class Skill Mode - Hover arena to preview targets & weakness/break impact, click to execute, or Right-Click / [Esc] to cancel.";
                 case CombatActionMode.Potion:
                     return "Potion Mode - Click any ally (or yourself) to heal [2 AP], or Right-Click / [Esc] to cancel.";
                 case CombatActionMode.Shove:
@@ -6944,6 +7995,32 @@ namespace Realmz.Game
                     }
                 }
             }
+
+            ScenarioEventNode nearbyEvent = ExploreSession.TryGetInteractableEventAt(pos);
+            if (nearbyEvent != null)
+            {
+                ScenarioEventNode capturedEvent = nearbyEvent;
+                label = ResolveScenarioPromptLabel(capturedEvent);
+                action = () => OpenScenarioEventModal(capturedEvent);
+            }
+        }
+
+        private static string ResolveScenarioPromptLabel(ScenarioEventNode ev)
+        {
+            if (ev == null)
+            {
+                return "Investigate [E]";
+            }
+
+            return ev.Kind switch
+            {
+                ScenarioEventKind.TrapChest => "Inspect Cache [E]",
+                ScenarioEventKind.LockedDoor => "Inspect Lock [E]",
+                ScenarioEventKind.TownRumor => "Hear Rumors [E]",
+                ScenarioEventKind.SecretDiscovery => "Inspect Alcove [E]",
+                ScenarioEventKind.BossEncounter => "Sanctum [E]",
+                _ => "Investigate [E]"
+            };
         }
 
         private void TryInteractNearbyNpcOrPoi()
@@ -6959,6 +8036,13 @@ namespace Realmz.Game
                 return;
             }
 
+            ScenarioEventNode nearbyEvent = ExploreSession.TryGetInteractableEventAt(ExploreSession.Position);
+            if (nearbyEvent != null)
+            {
+                OpenScenarioEventModal(nearbyEvent);
+                return;
+            }
+
             FindContextualExplorePoi(out _, out Action action);
             if (action != null)
             {
@@ -6966,7 +8050,197 @@ namespace Realmz.Game
                 return;
             }
 
-            hudController?.ShowToast("Move closer to a merchant or doorway to interact [E].", 1.8f);
+            hudController?.ShowToast("Move closer to a merchant, event, or doorway to interact [E].", 1.8f);
+        }
+
+        private bool TryFindActiveScenarioEventNear(GridCoord coord, int maxDist, out ScenarioEventNode matched)
+        {
+            matched = null;
+            if (ExploreSession == null)
+            {
+                return false;
+            }
+
+            IReadOnlyList<ScenarioEventNode> active = ExploreSession.GetActiveEventsOnCurrentMap();
+            for (int d = 0; d <= maxDist; d++)
+            {
+                for (int i = 0; i < active.Count; i++)
+                {
+                    if (active[i].Coord.ChebyshevDistance(coord) == d)
+                    {
+                        matched = active[i];
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private void TryCompletePendingScenarioEvent()
+        {
+            if (_isInCombat || ExploreSession == null || (hudController != null && hudController.IsModalOpen))
+            {
+                return;
+            }
+
+            if (_pendingScenarioEvent != null)
+            {
+                ScenarioEventNode ev = _pendingScenarioEvent;
+                _pendingScenarioEvent = null;
+                if (ExploreSession.Position.ChebyshevDistance(ev.Coord) <= 1 &&
+                    (string.IsNullOrWhiteSpace(ev.OneTimeFlag) || !ExploreSession.HasScenarioFlag(ev.OneTimeFlag)))
+                {
+                    OpenScenarioEventModal(ev);
+                }
+                return;
+            }
+
+            ScenarioEventNode exact = ExploreSession.TryGetInteractableEventAt(ExploreSession.Position);
+            if (exact != null && exact.Coord == ExploreSession.Position)
+            {
+                OpenScenarioEventModal(exact);
+            }
+        }
+
+        private void OpenScenarioEventModal(ScenarioEventNode ev)
+        {
+            if (hudController == null || ExploreSession == null || ev == null || _isInCombat)
+            {
+                return;
+            }
+
+            audioDirector?.PlayUiClick();
+            if (_isCampActive)
+            {
+                ExitCampMode();
+            }
+            StopExploreWalkCoroutine();
+
+            hudController.ShowScenarioEventModal(
+                ev,
+                ExploreSession,
+                choiceId => HandleScenarioChoiceSelected(ev, choiceId),
+                onClosed: () =>
+                {
+                    if (!_isInCombat && ExploreSession != null)
+                    {
+                        worldRenderer?.SetScenarioEventMarkers(ExploreSession.GetActiveEventsOnCurrentMap());
+                        RefreshContextualExplorePoi();
+                    }
+                });
+        }
+
+        private void HandleScenarioChoiceSelected(ScenarioEventNode ev, string choiceId)
+        {
+            if (ExploreSession == null || ev == null)
+            {
+                return;
+            }
+
+            ScenarioChoiceResolution res = ExploreSession.ResolveScenarioChoice(ev, choiceId);
+            if (res.Success)
+            {
+                if (res.GoldDelta > 0 || res.RewardItemId > 0)
+                {
+                    audioDirector?.PlayCoin();
+                }
+                else
+                {
+                    audioDirector?.PlayUiClick();
+                }
+            }
+            else
+            {
+                audioDirector?.PlayErrorThud();
+            }
+
+            worldRenderer?.SetScenarioEventMarkers(ExploreSession.GetActiveEventsOnCurrentMap());
+            RefreshContextualExplorePoi();
+            hudController?.RefreshExploreHud(ExploreSession, Bundle, null, null, 0, string.Empty, false, _lastContextPoiLabel);
+            if (res.Success &&
+                (string.Equals(choiceId, "accept_shadow_quest", StringComparison.Ordinal) ||
+                 string.Equals(choiceId, "turnin_shadow_quest", StringComparison.Ordinal)))
+            {
+                hudController?.RefreshQuestJournalModal(ExploreSession, Bundle);
+            }
+
+            if (res.TriggerBattleId > 0)
+            {
+                hudController?.ShowScenarioEventResult(res, keepOpen: false);
+                LaunchScenarioBattle(res.TriggerBattleId, ev);
+                return;
+            }
+
+            hudController?.ShowScenarioEventResult(res, keepOpen: true);
+        }
+
+        private void LaunchScenarioBattle(int battleId, ScenarioEventNode ev)
+        {
+            if (ExploreSession == null || Bundle == null)
+            {
+                return;
+            }
+
+            _activeEncounterZone = null;
+            _activeEncounterZoneKey = string.Empty;
+            _activeCombatSurpriseMode = CombatInitiativeSurpriseMode.None;
+            _activeCombatRewardBonusPct = 0;
+
+            List<MonsterDefinition> monsters = new List<MonsterDefinition>(3);
+            if (battleId == 138 || string.Equals(ev?.EventId, "crypt_lord_sanctum", StringComparison.OrdinalIgnoreCase))
+            {
+                monsters.Add(BuildCryptLordBossDefinition());
+                MonsterDefinition skel = FindMonsterById("skeletal_warrior");
+                if (skel != null) monsters.Add(skel);
+                MonsterDefinition zombie = FindMonsterById("zombie");
+                if (zombie != null) monsters.Add(zombie);
+                StartTacticalCombat(monsters, "Sanctum of the Crypt Lord", CombatInitiativeSurpriseMode.None, -1, startInDeployment: true);
+                return;
+            }
+
+            monsters.AddRange(SelectSkirmishMonsters(ExploreSession.CurrentMap != null && ExploreSession.CurrentMap.IsDungeon));
+            StartTacticalCombat(monsters, ev != null ? ev.Title : "Bywater Encounter", CombatInitiativeSurpriseMode.None, -1, startInDeployment: true);
+        }
+
+        private static MonsterDefinition BuildCryptLordBossDefinition()
+        {
+            return new MonsterDefinition(
+                index: 138,
+                id: "crypt_lord",
+                name: "Crypt Lord",
+                iconId: 505,
+                hitDice: 6,
+                hpBonus: 12,
+                hpMin: 48,
+                hpMax: 60,
+                hpDefault: 54,
+                ac: 22,
+                toHitBonus: 20,
+                dexterity: 14,
+                movementMax: 10,
+                size: 1,
+                numAttacks: 2,
+                attackDice: "1d10+3",
+                damageBonus: 3,
+                missileChancePct: 0,
+                castChancePct: 0,
+                rangedRange: 0,
+                rangedDice: string.Empty,
+                spellIds: null,
+                magicResistance: 15,
+                saves: new[] { 55, 65, 55, 60, 100, 60 },
+                spellImmunities: new[] { true, false, true, false, false, true },
+                isEvil: true,
+                isUndead: true,
+                xpReward: 250,
+                goldMin: 60,
+                goldMax: 100,
+                lootItemIds: new[] { 138, 622 },
+                role: "Boss",
+                specialAbilities: new[] { "cleave_2tile" },
+                baseMp: 4,
+                baseAp: 6);
         }
 
         private void InteractWithNpc(CartographyNpcPlacement npc)
@@ -8298,6 +9572,8 @@ namespace Realmz.Game
                 }
 
                 ExploreSession.SyncAfterCombat(qrSession, floorDeadToOne: true);
+                _recordedQuestKillsForBattle = false;
+                RecordVictoryQuestProgress(qrSession);
 
                 EnsureExploreHeroViews();
                 RefreshContextualExplorePoi();

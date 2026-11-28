@@ -17,12 +17,13 @@ You are working inside Kartik Gupta's dedicated gamedev workspace for **Realmz H
 4. **Core Architecture (`RealmzCore`):** `C:\Users\karti\realmz\remaster\RealmzCore\RealmzCore.csproj` (`netstandard2.1`) MUST maintain strictly ZERO `UnityEngine` or external NuGet dependencies. All Unity gameplay glue communicates with the compiled Release DLL at `remaster/RealmzUnity/Assets/Plugins/RealmzCore/RealmzCore.dll`.
 5. **Standalone Player Safety:** Keep strictly one `MonoBehaviour` per `.cs` file named identically to its class so Windows Standalone builds (`Realmz.exe`) never hit `level0` deserialization corruption.
 6. **Git Branch Safety:** All commits and pushes target `Remaster` / `origin/Remaster` only. Never modify or push to `main` (untouched at `21a951c`).
+7. **Explicit Out of Scope (M1 Vertical Slice):** No multiplayer/co-op, no full character-creation wizard, no rigged 3D characters, no scenario editor, no monetization/analytics/SDKs, and no second scenario beyond City of Bywater (`land_0` + `dungeon_0`) until M1 sign-off; ask before deviating.
 
 ---
 
 ## 2. Workspace Layout, Scratch Policy & Hygiene
 
-- **Canonical Design Docs & Audits:** Store persistent design docs, audits, and state snapshots in `remaster/docs/` (see [PROJECT-STATE.md](file:///C:/Users/karti/realmz/remaster/docs/PROJECT-STATE.md)).
+- **Canonical Design Docs & Audits:** Store persistent design docs, audits, and state snapshots in `remaster/docs/` (see [PROJECT-STATE.md](file:///C:/Users/karti/realmz/remaster/docs/PROJECT-STATE.md), [ART-BIBLE.md](file:///C:/Users/karti/realmz/remaster/docs/ART-BIBLE.md), [DECISIONS.md](file:///C:/Users/karti/realmz/remaster/docs/DECISIONS.md), and [CREDITS.md](file:///C:/Users/karti/realmz/remaster/docs/CREDITS.md)).
 - **Temporary Workspace Scratch (`.scratch/`):** Temporary art packs, proof screenshots (`.scratch/proofs/`), test XMLs/logs/scripts (`.scratch/runs/`), and agent task prompts (`.scratch/prompts/`) belong strictly inside gitignored `C:\Users\karti\realmz\.scratch\`. Never write Realmz files into `C:\Users\karti\LifeTwin`.
 - **Formatting & Subprocess Hygiene:** Enforce strictly zero em-dashes (`\u2014`) and zero en-dashes (`\u2013`) in every file, code comment, log, and message (use ASCII hyphens `-` or ` - ` only). Use `CREATE_NO_WINDOW = 0x08000000` on Windows Python `subprocess` calls.
 
@@ -50,7 +51,9 @@ You are working inside Kartik Gupta's dedicated gamedev workspace for **Realmz H
 
 ## 4. Workspace Automation & Quality Gates
 
-- **Unified Dev CLI (`remaster/dev.ps1`):** Run `powershell -ExecutionPolicy Bypass -File C:\Users\karti\realmz\remaster\dev.ps1 <command>` for `status`, `check` (architectural/hygiene lints), `sync-core` (Release build + `RealmzCore.Tests` + DLL copy/hash check), `test-python`, `test-fast`, `unity-recompile`, `unity-tests`, `proof`, `build`, `smoke`, and `test-all`.
+- **Unified Dev CLI (`remaster/dev.ps1`):** Run `powershell -ExecutionPolicy Bypass -File C:\Users\karti\realmz\remaster\dev.ps1 <command>` for `status`, `check` (architectural/hygiene lints), `sync-core` (Release build + `RealmzCore.Tests` + DLL copy/hash check), `test-python`, `test-fast`, `unity-recompile`, `unity-tests`, `proof`, `perf`, `build`, `smoke`, and `test-all`.
+- **Decision Log & Throwaway Commits:** Record non-trivial design, balance, UX, or art-rule changes in `remaster/docs/DECISIONS.md` (`§N`) before coding, and reference `(§N)` in commits; prefix throwaway debug hooks or sandboxes with `TEMP:`.
+- **Human Feel Handoff:** After any gameplay, UI, camera, audio, or shader change, end the reply with how to launch/repro plus `3-5` specific things to try by hand for feel.
 - **Automated Lifecycle Hooks (`.agents/hooks.json`):** `SessionStart` injects live branch, `RealmzCore.dll` sync status, and Unity Editor state; `PreToolUse` guards block `main` branch mutations, writes to `LifeTwin`, em/en-dashes, `UnityEngine` refs inside `RealmzCore`, and multi-`MonoBehaviour` files in `RealmzUnity/Assets/Scripts/`.
 - **Project Skills (`.agents/skills/`):**
   - `realmz-m1-ship-gate`: End-to-end M1 (*City of Bywater*) completion and 7-gate release verification.
